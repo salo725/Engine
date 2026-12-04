@@ -6,6 +6,7 @@
 //! the keyboard controller with its PS/2 keyboard and mouse, a serial port,
 //! the real time clock and the ACPI power management registers.
 
+pub mod blk;
 pub mod pci;
 
 /// Reads `size` (1, 2 or 4) little-endian bytes of `bytes` at `off`.
