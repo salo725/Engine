@@ -9,6 +9,8 @@ use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 
+use crate::sys;
+
 /// Size of a page in bytes.
 pub const PAGE_SIZE: u64 = 4096;
 
@@ -126,20 +128,25 @@ impl IoSpace {
     }
 }
 
-/// A contiguous RAM area backed by host memory.
+/// A contiguous RAM area backed by anonymous host memory obtained with `mmap`.
 pub struct RamArea {
     pub start: u64,
     pub len: u64,
-    pub mem: Vec<u8>,
+    /// Host address of the first byte; page-aligned, valid until dropped.
+    pub ptr: *mut u8,
 }
 
 /// All guest RAM. Areas never overlap and are kept in ascending order.
 ///
 /// Several virtual CPUs share the RAM, exactly as physical CPUs share memory on
 /// a real machine, so every accessor takes `&self` and goes through raw
-/// pointers into buffers that are allocated once and never move or shrink.
-/// No `&mut` into RAM is ever handed out, which is what makes the `UnsafeCell`
+/// pointers into mappings that are created once and never move or shrink. No
+/// `&mut` into RAM is ever handed out, which is what makes the `UnsafeCell`
 /// sound.
+///
+/// Memory is only committed by the kernel when the guest first touches it, so
+/// a machine with 4 GiB of guest RAM that idles uses far less host memory;
+/// huge pages are requested where the host allows it.
 #[derive(Default)]
 pub struct GuestMemory {
     areas: UnsafeCell<Vec<RamArea>>,
@@ -149,16 +156,51 @@ pub struct GuestMemory {
 unsafe impl Send for GuestMemory {}
 unsafe impl Sync for GuestMemory {}
 
+impl Drop for GuestMemory {
+    fn drop(&mut self) {
+        // SAFETY: exclusive borrow while dropping.
+        for a in unsafe { &*self.areas.get() } {
+            // SAFETY: the mapping was created in `add_area` and not unmapped before.
+            unsafe {
+                sys::munmap(a.ptr as *mut sys::c_void, a.len as usize);
+            }
+        }
+    }
+}
+
 impl GuestMemory {
     pub fn new() -> Self {
         GuestMemory { areas: UnsafeCell::new(Vec::new()) }
     }
 
-    pub fn add_area(&mut self, start: u64, len: u64) {
+    /// Adds `[start, start+len)` of RAM, zero-filled. `len` is rounded up to
+    /// a page. Fails only when the host cannot provide the mapping.
+    pub fn add_area(&mut self, start: u64, len: u64) -> std::io::Result<()> {
+        let len = (len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        // SAFETY: no file descriptor is involved; the kernel chooses the address.
+        let ptr = unsafe {
+            sys::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                sys::PROT_READ | sys::PROT_WRITE,
+                sys::MAP_PRIVATE | sys::MAP_ANONYMOUS | sys::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if ptr == sys::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Transparent huge pages: purely an optimisation, ignored when unsupported.
+        // SAFETY: the range is the mapping just created.
+        unsafe {
+            sys::madvise(ptr, len as usize, sys::MADV_HUGEPAGE);
+        }
         // SAFETY: exclusive borrow during construction.
-        unsafe { (*self.areas.get()).push(RamArea { start, len, mem: vec![0u8; len as usize] }) };
+        unsafe { (*self.areas.get()).push(RamArea { start, len, ptr: ptr as *mut u8 }) };
         // SAFETY: exclusive borrow during construction.
         unsafe { (*self.areas.get()).sort_by_key(|a| a.start) };
+        Ok(())
     }
 
     fn area_containing(&self, addr: u64) -> Option<usize> {
@@ -180,19 +222,38 @@ impl GuestMemory {
     #[inline]
     pub fn area_ptr(&self, addr: u64) -> Option<(*mut u8, u64, u64)> {
         let i = self.area_containing(addr)?;
-        // SAFETY: area list is immutable; the buffer pointer stays valid.
+        // SAFETY: area list is immutable; the mapping stays valid.
         let a = unsafe { &*self.areas.get() }.get(i)?;
-        Some((a.mem.as_ptr() as *mut u8, a.start, a.len))
+        Some((a.ptr, a.start, a.len))
     }
 
     /// Returns the host slice for `[addr, addr+len)` if it lies in one RAM area.
     #[inline]
     pub fn slice(&self, addr: u64, len: usize) -> Option<&[u8]> {
         let i = self.area_containing(addr)?;
-        // SAFETY: shared read-only view of RAM.
+        // SAFETY: shared view of RAM that stays mapped.
         let a = unsafe { &*self.areas.get() }.get(i)?;
         let off = (addr - a.start) as usize;
-        a.mem.get(off..off + len)
+        if off + len > a.len as usize {
+            return None;
+        }
+        // SAFETY: [ptr+off, ptr+off+len) is inside the mapping; nobody frees it
+        // while `self` is borrowed.
+        Some(unsafe { std::slice::from_raw_parts(a.ptr.add(off), len) })
+    }
+
+    /// Writable host slice for `[addr, addr+len)` if it lies in one RAM area.
+    #[inline]
+    pub fn slice_mut(&self, addr: u64, len: usize) -> Option<&mut [u8]> {
+        let i = self.area_containing(addr)?;
+        // SAFETY: shared view of the area list.
+        let a = unsafe { &*self.areas.get() }.get(i)?;
+        let off = (addr - a.start) as usize;
+        if off + len > a.len as usize {
+            return None;
+        }
+        // SAFETY: same as `slice`; the mapping is writable and outlives the borrow.
+        Some(unsafe { std::slice::from_raw_parts_mut(a.ptr.add(off), len) })
     }
 
     /// True when `[addr, addr+len)` lies entirely in RAM.

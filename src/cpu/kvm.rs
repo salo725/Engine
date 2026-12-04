@@ -597,12 +597,12 @@ pub fn cpuid_model(mut v: Vec<KvmCpuidEntry2>) -> Vec<KvmCpuidEntry2> {
     for e in v.iter_mut() {
         match e.function {
             1 => {
-                e.ecx &= !((1 << 12) | (1 << 28) | (1 << 29) | (1 << 30)); // FMA, AVX, F16C, RDRAND
+                e.ecx &= !((1 << 12) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30)); // FMA, AVX, F16C, RDRAND
                 e.ecx &= !((1 << 5) | (1 << 6) | (1 << 15) | (1 << 18)); // VMX, SMX, PDCM, DCA
             }
             7 if e.index == 0 => {
                 e.ebx &= (1 << 0) | (1 << 1) | (1 << 3) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9)
-                    | (1 << 10) | (1 << 18) | (1 << 19) | (1 << 21) | (1 << 22);
+                    | (1 << 18) | (1 << 19) | (1 << 21) | (1 << 22);
                 e.ecx &= (1 << 22) | (1 << 25) | (1 << 27) | (1 << 28);
                 e.edx &= (1 << 4) | (1 << 9) | (1 << 14);
             }
@@ -642,21 +642,24 @@ mod tests {
     #[test]
     fn cpuid_model_removes_avx_and_keeps_baseline() {
         let v = vec![
-            KvmCpuidEntry2 { function: 1, eax: 1, ebx: 2, ecx: (1 << 28) | (1 << 20) | (1 << 25) | (1 << 31), edx: u32::MAX, ..Default::default() },
-            KvmCpuidEntry2 { function: 7, eax: 1, ebx: (1 << 5) | (1 << 9) | (1 << 19), ecx: (1 << 22) | (1 << 5), edx: u32::MAX, ..Default::default() },
+            KvmCpuidEntry2 { function: 1, eax: 1, ebx: 2, ecx: (1 << 27) | (1 << 19) | (1 << 24) | (1 << 20) | (1 << 25) | (1 << 31), edx: u32::MAX, ..Default::default() },
+            KvmCpuidEntry2 { function: 7, eax: 1, ebx: (1 << 5) | (1 << 9) | (1 << 10) | (1 << 19), ecx: (1 << 22) | (1 << 5), edx: u32::MAX, ..Default::default() },
             KvmCpuidEntry2 { function: 7, index: 1, eax: 7, ..Default::default() },
             KvmCpuidEntry2 { function: 0x0a, eax: 1, ..Default::default() },
             KvmCpuidEntry2 { function: 0x4000_0001, eax: 0x7b, ..Default::default() },
         ];
         let m = cpuid_model(v);
         let l1 = leaf(&m, 1).unwrap();
-        assert_eq!(l1.ecx & (1 << 28), 0, "AVX removed");
-        assert_eq!(l1.ecx & (1 << 20), 1 << 20, "SSE4.2 kept");
-        assert_eq!(l1.ecx & (1 << 25), 1 << 25, "AES kept");
+        assert_eq!(l1.ecx & (1 << 27), 0, "AVX removed");
+        assert_eq!(l1.ecx & (1 << 19), 1 << 19, "SSE4.2 kept");
+        assert_eq!(l1.ecx & (1 << 24), 1 << 24, "AES kept");
+        assert_eq!(l1.ecx & (1 << 25), 1 << 25, "XSAVE kept");
+        assert_eq!(l1.ecx & (1 << 20), 1 << 20, "x2APIC kept");
         assert_eq!(l1.ecx & (1 << 31), 1 << 31, "hypervisor bit kept");
         let l7 = leaf(&m, 7).unwrap();
         assert_eq!(l7.ebx & (1 << 5), 0, "AVX2 removed");
-        assert_eq!(l7.ebx & (1 << 9), 1 << 9, "ERMS kept");
+        assert_eq!(l7.ebx & (1 << 10), 0, "RTM removed");
+        assert_eq!(l7.ebx & (1 << 9), 1 << 9, "INVPCID kept");
         assert!(leaf(&m, 0x0a).is_none(), "PMU leaf dropped");
         assert_eq!(leaf(&m, 0x4000_0001).unwrap().eax, 0x7b, "KVM leaves untouched");
         assert!(m.iter().any(|e| e.function == 7 && e.index == 1 && e.eax == 0));

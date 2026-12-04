@@ -7,6 +7,7 @@
 
 mod bus;
 mod cpu;
+mod devices;
 mod sys;
 
 fn main() {
