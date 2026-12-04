@@ -7,6 +7,7 @@
 //! the real time clock and the ACPI power management registers.
 
 pub mod blk;
+pub mod gpu;
 pub mod pci;
 
 /// Reads `size` (1, 2 or 4) little-endian bytes of `bytes` at `off`.

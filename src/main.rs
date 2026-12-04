@@ -8,6 +8,7 @@
 mod bus;
 mod cpu;
 mod devices;
+mod display;
 mod iso9660;
 mod virtio;
 mod sys;
