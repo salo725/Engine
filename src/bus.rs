@@ -79,7 +79,7 @@ impl IoSpace {
         ranges.retain(|r| r.start < r.end);
         let idx = ranges.partition_point(|r| r.start < start);
         ranges.insert(idx, Range { start, end, target });
-        let _ = ranges.iter().enumerate().skip(1).all(|(i, r)| r.start >= ranges[i - 1].end);
+        debug_assert!(ranges.windows(2).all(|w| w[0].end <= w[1].start), "overlapping I/O ranges");
     }
 
     pub fn unmap(&mut self, start: u64, len: u64) {
@@ -327,15 +327,19 @@ impl IrqLines {
         }
     }
 
-    /// Drives a level-triggered line.
-    pub fn set_level(&self, gsi: usize, level: bool) {
+    /// Drives a level-triggered line; returns whether the level changed.
+    pub fn set_level(&self, gsi: usize, level: bool) -> bool {
         if gsi >= MAX_GSI {
-            return;
+            return false;
         }
         let bit = 1u32 << (gsi & 31);
         let w = &self.levels[gsi >> 5];
-        let _ = if level { w.fetch_or(bit, Ordering::Release) } else { w.fetch_and(!bit, Ordering::Release) };
-        self.changed();
+        let old = if level { w.fetch_or(bit, Ordering::Release) } else { w.fetch_and(!bit, Ordering::Release) };
+        let changed = (old & bit != 0) != level;
+        if changed {
+            self.changed();
+        }
+        changed
     }
 
     /// Pulses an edge-triggered line. The pulse is latched until consumed.
@@ -380,6 +384,12 @@ impl IrqLines {
         self.epoch.load(Ordering::Acquire)
     }
 
+    /// Wakes every halted virtual CPU without changing a line (used when a
+    /// timer or a device other than an interrupt line needs attention).
+    pub fn kick(&self) {
+        self.changed();
+    }
+
     /// Blocks until an interrupt line changes or `timeout_ns` nanoseconds pass.
     pub fn wait_for_change(&self, last_epoch: u32, timeout_ns: u64) {
         if timeout_ns == 0 {
@@ -395,5 +405,19 @@ impl IrqLines {
         let _ = self
             .wake_cvar
             .wait_timeout(guard, std::time::Duration::from_nanos(timeout_ns.min(1_000_000_000)));
+    }
+}
+
+/// Where devices send their interrupt request lines. With KVM the controller
+/// sits in the kernel; without it the emulator's own PIC and I/O APIC play
+/// that role (see `devices::pic` / `devices::ioapic`).
+pub trait IrqChip: Send + Sync {
+    /// Drives global system interrupt `gsi` to `level`.
+    fn set_irq(&self, gsi: u32, level: bool);
+
+    /// Raises `gsi` for one edge.
+    fn pulse_irq(&self, gsi: u32) {
+        self.set_irq(gsi, true);
+        self.set_irq(gsi, false);
     }
 }

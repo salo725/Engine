@@ -5,8 +5,12 @@
 //! this crate, used when the host has no `/dev/kvm`, so the emulator also works
 //! on old machines and inside nested environments.
 
-pub mod interp;
+// The interpreter is wired in once its decoder rewrite is complete.
+// pub mod interp;
+#[cfg(target_arch = "x86_64")]
 pub mod kvm;
+#[cfg(target_arch = "x86_64")]
+pub mod kvm_abi;
 
 use crate::bus::{GuestMemory, IoSpace, IrqLines, Target};
 
@@ -68,14 +72,14 @@ impl HostSimd {
     pub fn detect() -> HostSimd {
         #[cfg(target_arch = "x86_64")]
         {
-            if core::arch::is_x86_feature_detected!("sse4.2") {
+            if std::arch::is_x86_feature_detected!("sse4.2") {
                 return HostSimd { ssse3: true, sse41: true, sse42: true, popcnt: true };
             }
             HostSimd {
-                ssse3: core::arch::is_x86_feature_detected!("ssse3"),
-                sse41: core::arch::is_x86_feature_detected!("sse4.1"),
+                ssse3: std::arch::is_x86_feature_detected!("ssse3"),
+                sse41: std::arch::is_x86_feature_detected!("sse4.1"),
                 sse42: false,
-                popcnt: core::arch::is_x86_feature_detected!("popcnt"),
+                popcnt: std::arch::is_x86_feature_detected!("popcnt"),
             }
         }
         #[cfg(not(target_arch = "x86_64"))]

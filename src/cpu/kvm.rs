@@ -1,0 +1,664 @@
+//! KVM back end: the guest runs on the hardware virtualisation extensions of
+//! the host (Intel VT-x or AMD-V) through the KVM interface of the kernel.
+//!
+//! Only the thin layer between Rust structures and the KVM ioctls lives here.
+//! Interrupt controllers (local and I/O APIC, 8259A, PIT) are emulated inside
+//! the kernel, which is both faster and simpler; every device the Android
+//! image needs beyond those is modelled in this crate (see `devices`).
+
+use std::fs::File;
+use std::io;
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::ptr;
+use std::sync::Arc;
+
+use crate::bus::{IrqChip, IrqLines};
+use crate::sys::{self, c_int, c_ulong, c_void};
+use super::kvm_abi as abi;
+
+/// Maximum number of entries in the CPUID and MSR buffers.
+pub const MAX_CPUID: usize = 80;
+pub const MAX_MSRS: usize = 64;
+
+// ---- KVM structures (layouts asserted against the generated header values) --
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmRegs {
+    pub rax: u64, pub rbx: u64, pub rcx: u64, pub rdx: u64,
+    pub rsi: u64, pub rdi: u64, pub rsp: u64, pub rbp: u64,
+    pub r8: u64, pub r9: u64, pub r10: u64, pub r11: u64,
+    pub r12: u64, pub r13: u64, pub r14: u64, pub r15: u64,
+    pub rip: u64, pub rflags: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmSegment {
+    pub base: u64,
+    pub limit: u32,
+    pub selector: u16,
+    pub type_: u8,
+    pub present: u8,
+    pub dpl: u8,
+    pub db: u8,
+    pub s: u8,
+    pub l: u8,
+    pub g: u8,
+    pub avl: u8,
+    pub unusable: u8,
+    pub padding: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmDtable {
+    pub base: u64,
+    pub limit: u16,
+    pub padding: [u16; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmSregs {
+    pub cs: KvmSegment, pub ds: KvmSegment, pub es: KvmSegment, pub fs: KvmSegment,
+    pub gs: KvmSegment, pub ss: KvmSegment, pub tr: KvmSegment, pub ldt: KvmSegment,
+    pub gdt: KvmDtable, pub idt: KvmDtable,
+    pub cr0: u64, pub cr2: u64, pub cr3: u64, pub cr4: u64, pub cr8: u64,
+    pub efer: u64, pub apic_base: u64,
+    pub interrupt_bitmap: [u64; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmCpuidEntry2 {
+    pub function: u32,
+    pub index: u32,
+    pub flags: u32,
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+    pub padding: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KvmCpuid2 {
+    nent: u32,
+    padding: u32,
+    entries: [KvmCpuidEntry2; MAX_CPUID],
+}
+
+impl Default for KvmCpuid2 {
+    fn default() -> Self {
+        KvmCpuid2 { nent: 0, padding: 0, entries: [KvmCpuidEntry2::default(); MAX_CPUID] }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KvmMsrEntry {
+    index: u32,
+    reserved: u32,
+    data: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KvmMsrs {
+    nmsrs: u32,
+    pad: u32,
+    entries: [KvmMsrEntry; MAX_MSRS],
+}
+
+impl Default for KvmMsrs {
+    fn default() -> Self {
+        KvmMsrs { nmsrs: 0, pad: 0, entries: [KvmMsrEntry::default(); MAX_MSRS] }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KvmUserMemRegion {
+    slot: u32,
+    flags: u32,
+    guest_phys_addr: u64,
+    memory_size: u64,
+    userspace_addr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KvmIrqLevel {
+    irq: u32,
+    level: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KvmGuestDebug {
+    control: u32,
+    pad: u32,
+    arch: [u64; 8],
+}
+
+/// Layout checks: fail to compile if the structures drift from the header.
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<KvmRegs>() == abi::SIZE_kvm_regs);
+    assert!(size_of::<KvmSregs>() == abi::SIZE_kvm_sregs);
+    assert!(size_of::<KvmSegment>() == abi::SIZE_kvm_segment);
+    assert!(size_of::<KvmDtable>() == abi::SIZE_kvm_dtable);
+    assert!(size_of::<KvmCpuidEntry2>() == abi::SIZE_kvm_cpuid_entry2);
+    assert!(offset_of!(KvmCpuid2, entries) == abi::OFF_kvm_cpuid2_entries);
+    assert!(size_of::<KvmMsrEntry>() == abi::SIZE_kvm_msr_entry);
+    assert!(offset_of!(KvmMsrs, entries) == abi::OFF_kvm_msrs_entries);
+    assert!(size_of::<KvmUserMemRegion>() == abi::SIZE_kvm_userspace_memory_region);
+    assert!(size_of::<KvmIrqLevel>() == abi::SIZE_kvm_irq_level);
+    assert!(size_of::<KvmGuestDebug>() == abi::SIZE_kvm_guest_debug);
+};
+
+// ---- Views into the shared `kvm_run` page ----------------------------------
+
+/// A memory-mapped I/O access the guest made (`KVM_EXIT_MMIO`).
+#[derive(Clone, Copy, Debug)]
+pub struct MmioExit {
+    pub addr: u64,
+    pub len: usize,
+    pub is_write: bool,
+    pub data: [u8; 8],
+}
+
+/// A port I/O access the guest made (`KVM_EXIT_IO`). For string instructions
+/// `count` values of `size` bytes each go to the same port.
+#[derive(Clone, Copy, Debug)]
+pub struct IoExit {
+    pub port: u16,
+    pub size: usize,
+    pub count: usize,
+    pub is_write: bool,
+}
+
+/// Why `KVM_RUN` returned.
+#[derive(Clone, Debug)]
+pub enum RunExit {
+    /// Port I/O; the values follow in `data`.
+    Io(IoExit),
+    /// Memory-mapped I/O.
+    Mmio(MmioExit),
+    /// The guest executed `hlt`.
+    Hlt,
+    /// The guest requested a reset (for example a triple fault or a write to
+    /// the reset register handled in kernel space).
+    Reset,
+    /// The guest powered itself off or hit a triple fault.
+    Shutdown,
+    /// The guest crashed (`KVM_SYSTEM_EVENT_CRASH`).
+    Crash,
+    /// An exception the kernel could not deliver itself.
+    Exception { vector: u8, error_code: u32 },
+    /// A debug exception that has to be re-injected.
+    Debug,
+    /// A signal or a pending interrupt interrupted the run; nothing to do.
+    Spurious,
+    /// An unrecoverable error.
+    Failed(String),
+}
+
+/// Everything reported with a `KVM_RUN` exit.
+#[derive(Clone, Copy)]
+pub struct KvmRun {
+    base: *mut u8,
+}
+
+const MMIO: usize = abi::OFF_kvm_run_mmio_phys_addr;
+const IO: usize = abi::OFF_kvm_run_io_direction;
+
+impl KvmRun {
+    #[inline]
+    fn u8_at(&self, off: usize) -> u8 {
+        // SAFETY: the run page stays mapped for the life of the vCPU.
+        unsafe { self.base.add(off).read() }
+    }
+
+    #[inline]
+    fn u16_at(&self, off: usize) -> u16 {
+        // SAFETY: as above.
+        unsafe { (self.base.add(off) as *const u16).read_unaligned() }
+    }
+
+    #[inline]
+    fn u32_at(&self, off: usize) -> u32 {
+        // SAFETY: as above.
+        unsafe { (self.base.add(off) as *const u32).read_unaligned() }
+    }
+
+    #[inline]
+    fn u64_at(&self, off: usize) -> u64 {
+        // SAFETY: as above.
+        unsafe { (self.base.add(off) as *const u64).read_unaligned() }
+    }
+
+    /// Classifies the exit; call right after `Vcpu::run`.
+    pub fn exit(&self) -> RunExit {
+        match self.u32_at(abi::OFF_kvm_run_exit_reason) {
+            abi::KVM_EXIT_IO => RunExit::Io(IoExit {
+                port: self.u16_at(IO + abi::OFF_kvm_run_io_port - IO),
+                size: self.u8_at(IO + abi::OFF_kvm_run_io_size - IO) as usize,
+                count: self.u32_at(IO + abi::OFF_kvm_run_io_count - IO) as usize,
+                is_write: self.u8_at(IO) == abi::KVM_EXIT_IO_OUT as u8,
+            }),
+            abi::KVM_EXIT_MMIO => RunExit::Mmio(MmioExit {
+                addr: self.u64_at(MMIO),
+                len: self.u32_at(abi::OFF_kvm_run_mmio_len) as usize,
+                is_write: self.u8_at(abi::OFF_kvm_run_mmio_is_write) != 0,
+                data: {
+                    let mut d = [0u8; 8];
+                    for (i, b) in d.iter_mut().enumerate() {
+                        *b = self.u8_at(abi::OFF_kvm_run_mmio_data + i);
+                    }
+                    d
+                },
+            }),
+            abi::KVM_EXIT_HLT => RunExit::Hlt,
+            abi::KVM_EXIT_SHUTDOWN => RunExit::Shutdown,
+            abi::KVM_EXIT_SYSTEM_EVENT => match self.u32_at(abi::OFF_kvm_run_system_event_type) {
+                abi::KVM_SYSTEM_EVENT_RESET => RunExit::Reset,
+                abi::KVM_SYSTEM_EVENT_CRASH => RunExit::Crash,
+                _ => RunExit::Shutdown,
+            },
+            abi::KVM_EXIT_EXCEPTION => RunExit::Exception {
+                vector: self.u32_at(abi::OFF_kvm_run_ex_exception) as u8,
+                error_code: self.u32_at(abi::OFF_kvm_run_ex_error_code),
+            },
+            abi::KVM_EXIT_DEBUG => RunExit::Debug,
+            abi::KVM_EXIT_INTR | abi::KVM_EXIT_IRQ_WINDOW_OPEN => RunExit::Spurious,
+            abi::KVM_EXIT_FAIL_ENTRY => RunExit::Failed(format!(
+                "KVM entry failed (reason {:#x}, cpu {})",
+                self.u64_at(abi::OFF_kvm_run_fail_entry_hardware_entry_failure_reason),
+                self.u32_at(abi::OFF_kvm_run_fail_entry_cpu)
+            )),
+            abi::KVM_EXIT_INTERNAL_ERROR => RunExit::Failed(format!(
+                "KVM internal error {}",
+                self.u32_at(abi::OFF_kvm_run_internal_suberror)
+            )),
+            other => RunExit::Failed(format!("KVM exit reason {other}")),
+        }
+    }
+
+    /// The port I/O values: `count` values of `size` bytes, little-endian.
+    pub fn io_data(&self) -> &[u8] {
+        let io = match self.exit() {
+            RunExit::Io(io) => io,
+            _ => return &[],
+        };
+        let off = self.u64_at(abi::OFF_kvm_run_io_data_offset) as usize;
+        // SAFETY: KVM reports the offset within the mapped run page.
+        unsafe { core::slice::from_raw_parts(self.base.add(off), io.count * io.size) }
+    }
+
+    /// Overwrites the port I/O values (result of an `in` instruction).
+    pub fn set_io_data(&self, data: &[u8]) {
+        if let RunExit::Io(io) = self.exit() {
+            let off = self.u64_at(abi::OFF_kvm_run_io_data_offset) as usize;
+            let n = data.len().min(io.count * io.size);
+            // SAFETY: the destination is inside the mapped run page.
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), self.base.add(off), n) };
+        }
+    }
+
+    /// Stores the result of a memory-mapped read.
+    pub fn set_mmio_data(&self, data: &[u8]) {
+        if let RunExit::Mmio(m) = self.exit() {
+            let n = data.len().min(m.len).min(8);
+            // SAFETY: `mmio.data` is 8 bytes inside the mapped run page.
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), self.base.add(abi::OFF_kvm_run_mmio_data), n) };
+        }
+    }
+}
+
+// ---- ioctl helpers ----------------------------------------------------------
+
+fn ioctl(fd: RawFd, req: c_ulong, arg: *mut c_void) -> io::Result<c_int> {
+    loop {
+        // SAFETY: the caller passes a valid (possibly null) argument for `req`.
+        let r = unsafe { sys::ioctl(fd, req, arg) };
+        if r >= 0 {
+            return Ok(r);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+fn ioctl_ptr<T>(fd: RawFd, req: c_ulong, arg: &mut T) -> io::Result<c_int> {
+    ioctl(fd, req, arg as *mut T as *mut c_void)
+}
+
+/// The KVM driver (`/dev/kvm`).
+pub struct Kvm {
+    fd: File,
+    run_map_size: usize,
+}
+
+impl Kvm {
+    pub fn open() -> io::Result<Kvm> {
+        let fd = File::options().read(true).write(true).open("/dev/kvm")?;
+        let v = ioctl(fd.as_raw_fd(), abi::KVM_GET_API_VERSION, ptr::null_mut())?;
+        if v != abi::KVM_API_VERSION as c_int {
+            return Err(io::Error::other(format!("unexpected KVM API version {v}")));
+        }
+        let n = ioctl(fd.as_raw_fd(), abi::KVM_GET_VCPU_MMAP_SIZE, ptr::null_mut())?;
+        if n <= 0 || (n as usize) < abi::SIZE_kvm_run {
+            return Err(io::Error::other(format!("bad KVM run area size {n}")));
+        }
+        Ok(Kvm { fd, run_map_size: n as usize })
+    }
+
+    pub fn create_vm(&self) -> io::Result<Vm> {
+        let fd = ioctl(self.fd.as_raw_fd(), abi::KVM_CREATE_VM, ptr::null_mut())?;
+        // SAFETY: KVM returned a fresh file descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        Ok(Vm { fd: file, run_map_size: self.run_map_size })
+    }
+}
+
+/// A virtual machine: its memory slots, interrupt chip and virtual CPUs.
+pub struct Vm {
+    fd: File,
+    run_map_size: usize,
+}
+
+impl Vm {
+    pub fn check_extension(&self, cap: u32) -> bool {
+        ioctl(self.fd.as_raw_fd(), abi::KVM_CHECK_EXTENSION, cap as usize as *mut c_void)
+            .map(|r| r > 0)
+            .unwrap_or(false)
+    }
+
+    /// Registers guest RAM: `[gpa, gpa+len)` is backed by host memory at `ptr`.
+    pub fn set_memory(&self, slot: u32, gpa: u64, len: u64, ptr: *mut u8) -> io::Result<()> {
+        let mut r = KvmUserMemRegion {
+            slot,
+            flags: 0,
+            guest_phys_addr: gpa,
+            memory_size: len,
+            userspace_addr: ptr as u64,
+        };
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_SET_USER_MEMORY_REGION, &mut r).map(|_| ())
+    }
+
+    /// Creates the in-kernel 8259A / I/O APIC pair.
+    pub fn create_irqchip(&self) -> io::Result<()> {
+        ioctl(self.fd.as_raw_fd(), abi::KVM_CREATE_IRQCHIP, ptr::null_mut()).map(|_| ())
+    }
+
+    /// Creates the in-kernel PIT (timer); port 0x61 stays in kernel space.
+    pub fn create_pit2(&self) -> io::Result<()> {
+        let mut cfg = [0u32; 16];
+        cfg[0] = abi::KVM_PIT_SPEAKER_DUMMY;
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_CREATE_PIT2, &mut cfg).map(|_| ())
+    }
+
+    pub fn create_vcpu(&self, id: u32) -> io::Result<Vcpu> {
+        let fd = ioctl(self.fd.as_raw_fd(), abi::KVM_CREATE_VCPU, id as usize as *mut c_void)?;
+        // SAFETY: KVM returned a fresh file descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        // SAFETY: KVM maps the run page of this vCPU at offset 0 of its descriptor.
+        let ptr = unsafe {
+            sys::mmap(
+                ptr::null_mut(),
+                self.run_map_size,
+                sys::PROT_READ | sys::PROT_WRITE,
+                sys::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == sys::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Vcpu { fd: file, id, run_ptr: ptr as *mut u8, map_len: self.run_map_size })
+    }
+
+    pub fn supported_cpuid(&self) -> io::Result<Vec<KvmCpuidEntry2>> {
+        let mut c = KvmCpuid2 { nent: MAX_CPUID as u32, ..Default::default() };
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_GET_SUPPORTED_CPUID, &mut c)?;
+        let n = (c.nent as usize).min(MAX_CPUID);
+        Ok(c.entries[..n].to_vec())
+    }
+
+    /// Drives one input line of the in-kernel interrupt controller.
+    pub fn irq_line(&self, gsi: u32, level: bool) -> io::Result<()> {
+        let mut lv = KvmIrqLevel { irq: gsi, level: level as u32 };
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_IRQ_LINE, &mut lv).map(|_| ())
+    }
+}
+
+/// Routes the interrupt lines of the devices into the in-kernel controller.
+pub struct KvmIrqChip {
+    vm: Arc<Vm>,
+    lines: Arc<IrqLines>,
+}
+
+impl KvmIrqChip {
+    pub fn new(vm: Arc<Vm>, lines: Arc<IrqLines>) -> KvmIrqChip {
+        KvmIrqChip { vm, lines }
+    }
+}
+
+impl IrqChip for KvmIrqChip {
+    fn set_irq(&self, gsi: u32, level: bool) {
+        // Only changed lines cost an ioctl.
+        if self.lines.set_level(gsi as usize, level) && self.vm.irq_line(gsi, level).is_err() {
+            eprintln!("engine: KVM_IRQ_LINE failed");
+        }
+    }
+}
+
+/// One virtual CPU.
+pub struct Vcpu {
+    fd: File,
+    id: u32,
+    run_ptr: *mut u8,
+    map_len: usize,
+}
+
+// SAFETY: the descriptor and the mapped run page are used by one thread at a
+// time; they are moved to the vCPU thread once and never shared.
+unsafe impl Send for Vcpu {}
+
+impl Drop for Vcpu {
+    fn drop(&mut self) {
+        // SAFETY: the mapping was created in `Vm::create_vcpu`.
+        unsafe {
+            sys::munmap(self.run_ptr as *mut c_void, self.map_len);
+        }
+    }
+}
+
+impl Vcpu {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Runs guest code until the next exit.
+    pub fn run(&self) -> io::Result<KvmRun> {
+        ioctl(self.fd.as_raw_fd(), abi::KVM_RUN, self.run_ptr as *mut c_void)?;
+        Ok(KvmRun { base: self.run_ptr })
+    }
+
+    pub fn get_regs(&self) -> io::Result<KvmRegs> {
+        let mut r = KvmRegs::default();
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_GET_REGS, &mut r)?;
+        Ok(r)
+    }
+
+    pub fn set_regs(&self, r: &KvmRegs) -> io::Result<()> {
+        let mut c = *r;
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_SET_REGS, &mut c).map(|_| ())
+    }
+
+    pub fn get_sregs(&self) -> io::Result<KvmSregs> {
+        let mut s = KvmSregs::default();
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_GET_SREGS, &mut s)?;
+        Ok(s)
+    }
+
+    pub fn set_sregs(&self, s: &KvmSregs) -> io::Result<()> {
+        let mut c = *s;
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_SET_SREGS, &mut c).map(|_| ())
+    }
+
+    pub fn set_cpuid2(&self, entries: &[KvmCpuidEntry2]) -> io::Result<()> {
+        if entries.len() > MAX_CPUID {
+            return Err(io::Error::other("too many CPUID entries"));
+        }
+        let mut c = KvmCpuid2 { nent: entries.len() as u32, ..Default::default() };
+        for (d, s) in c.entries.iter_mut().zip(entries) {
+            *d = *s;
+        }
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_SET_CPUID2, &mut c).map(|_| ())
+    }
+
+    /// Writes model specific registers; returns the number written.
+    pub fn set_msrs(&self, msrs: &[(u32, u64)]) -> io::Result<usize> {
+        let n = msrs.len().min(MAX_MSRS);
+        let mut m = KvmMsrs { nmsrs: n as u32, ..Default::default() };
+        for (e, (index, data)) in m.entries.iter_mut().zip(msrs) {
+            *e = KvmMsrEntry { index: *index, reserved: 0, data: *data };
+        }
+        let r = ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_SET_MSRS, &mut m)?;
+        Ok(r as usize)
+    }
+
+    /// Fixes the guest TSC frequency (needs `KVM_CAP_TSC_CONTROL`).
+    pub fn set_tsc_khz(&self, khz: u32) -> io::Result<()> {
+        ioctl(self.fd.as_raw_fd(), abi::KVM_SET_TSC_KHZ, khz as usize as *mut c_void).map(|_| ())
+    }
+
+    /// Hands a debug exception back to the guest after it was reported.
+    pub fn inject_debug(&self) -> io::Result<()> {
+        let mut d = KvmGuestDebug { control: abi::KVM_GUESTDBG_INJECT_BP, ..Default::default() };
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_SET_GUEST_DEBUG, &mut d).map(|_| ())
+    }
+
+    /// Puts the CPU in the state the 32-bit entry point of a Linux kernel
+    /// expects: protected mode, paging off, flat 4 GiB segments, interrupts
+    /// off, and the address of the boot parameters in `esi` (and `ebx`, for
+    /// protocol versions before 2.12).
+    pub fn boot_protected_32(&self, entry: u32, boot_params: u32) -> io::Result<()> {
+        const CODE: u8 = 0x0b; // present, code, execute/read/accessed
+        const DATA: u8 = 0x03; // present, data, read/write/accessed
+        let seg = |ty: u8| KvmSegment {
+            base: 0,
+            limit: u32::MAX,
+            selector: 0,
+            type_: ty,
+            present: 1,
+            dpl: 0,
+            db: 1,
+            s: 1,
+            l: 0,
+            g: 1,
+            avl: 0,
+            unusable: 0,
+            padding: 0,
+        };
+        let sregs = KvmSregs {
+            cs: seg(CODE),
+            ds: seg(DATA),
+            es: seg(DATA),
+            fs: seg(DATA),
+            gs: seg(DATA),
+            ss: seg(DATA),
+            // A 32-bit busy TSS with no table behind it: the guest loads its own.
+            tr: KvmSegment { limit: 0xffff, type_: 0x0b, present: 1, db: 1, ..Default::default() },
+            ldt: KvmSegment { unusable: 1, ..Default::default() },
+            cr0: 0x31, // protection enabled, error reporting native, extension type
+            apic_base: 0xfee0_0100, // local APIC at 0xfee00000, bootstrap CPU
+            ..Default::default()
+        };
+        self.set_sregs(&sregs)?;
+        let regs = KvmRegs { rip: entry as u64, rsi: boot_params as u64, rbx: boot_params as u64, rflags: 2, ..Default::default() };
+        self.set_regs(&regs)
+    }
+}
+
+/// Narrows what KVM would expose to features every host can honour and the
+/// guest image does not depend on: SSE4 and below, no AVX or AVX-512, no
+/// transactional memory, memory protection keys, SGX or nested
+/// virtualisation. Everything else (KVM paravirtual clock and spinlocks,
+/// topology, cache and TSC leaves) is passed through unchanged.
+pub fn cpuid_model(mut v: Vec<KvmCpuidEntry2>) -> Vec<KvmCpuidEntry2> {
+    for e in v.iter_mut() {
+        match e.function {
+            1 => {
+                e.ecx &= !((1 << 12) | (1 << 28) | (1 << 29) | (1 << 30)); // FMA, AVX, F16C, RDRAND
+                e.ecx &= !((1 << 5) | (1 << 6) | (1 << 15) | (1 << 18)); // VMX, SMX, PDCM, DCA
+            }
+            7 if e.index == 0 => {
+                e.ebx &= (1 << 0) | (1 << 1) | (1 << 3) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9)
+                    | (1 << 10) | (1 << 18) | (1 << 19) | (1 << 21) | (1 << 22);
+                e.ecx &= (1 << 22) | (1 << 25) | (1 << 27) | (1 << 28);
+                e.edx &= (1 << 4) | (1 << 9) | (1 << 14);
+            }
+            7 if e.index != 0 => {
+                e.eax = 0;
+                e.ebx = 0;
+                e.ecx = 0;
+                e.edx = 0;
+            }
+            0x8000_0001 => {
+                e.ecx &= !((1 << 2) | (1 << 11) | (1 << 15) | (1 << 16)); // SVM, XOP, LWP, FMA4
+                e.ecx &= !((1 << 22) | (1 << 23)); // performance counters
+            }
+            0x8000_001d..=0x8000_001f | 0x8000_0020..=0x8000_0026 => {
+                e.eax = 0;
+                e.ebx = 0;
+                e.ecx = 0;
+                e.edx = 0;
+            }
+            _ => {}
+        }
+    }
+    // Omit leaves the guest has no use for.
+    v.retain(|e| !matches!(e.function, 0x0a | 0x0f | 0x14 | 0x1b | 0x1f | 0x8000_001d..=0x8000_0026));
+    v
+}
+
+/// Entry state of the bootstrap CPU for the first run.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaf(v: &[KvmCpuidEntry2], function: u32) -> Option<&KvmCpuidEntry2> {
+        v.iter().find(|e| e.function == function && e.index == 0)
+    }
+
+    #[test]
+    fn cpuid_model_removes_avx_and_keeps_baseline() {
+        let v = vec![
+            KvmCpuidEntry2 { function: 1, eax: 1, ebx: 2, ecx: (1 << 28) | (1 << 20) | (1 << 25) | (1 << 31), edx: u32::MAX, ..Default::default() },
+            KvmCpuidEntry2 { function: 7, eax: 1, ebx: (1 << 5) | (1 << 9) | (1 << 19), ecx: (1 << 22) | (1 << 5), edx: u32::MAX, ..Default::default() },
+            KvmCpuidEntry2 { function: 7, index: 1, eax: 7, ..Default::default() },
+            KvmCpuidEntry2 { function: 0x0a, eax: 1, ..Default::default() },
+            KvmCpuidEntry2 { function: 0x4000_0001, eax: 0x7b, ..Default::default() },
+        ];
+        let m = cpuid_model(v);
+        let l1 = leaf(&m, 1).unwrap();
+        assert_eq!(l1.ecx & (1 << 28), 0, "AVX removed");
+        assert_eq!(l1.ecx & (1 << 20), 1 << 20, "SSE4.2 kept");
+        assert_eq!(l1.ecx & (1 << 25), 1 << 25, "AES kept");
+        assert_eq!(l1.ecx & (1 << 31), 1 << 31, "hypervisor bit kept");
+        let l7 = leaf(&m, 7).unwrap();
+        assert_eq!(l7.ebx & (1 << 5), 0, "AVX2 removed");
+        assert_eq!(l7.ebx & (1 << 9), 1 << 9, "ERMS kept");
+        assert!(leaf(&m, 0x0a).is_none(), "PMU leaf dropped");
+        assert_eq!(leaf(&m, 0x4000_0001).unwrap().eax, 0x7b, "KVM leaves untouched");
+        assert!(m.iter().any(|e| e.function == 7 && e.index == 1 && e.eax == 0));
+    }
+}

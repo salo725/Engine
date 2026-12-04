@@ -1,0 +1,186 @@
+//! The few C library entry points the emulator calls directly.
+//!
+//! Everything else (KVM interface, device models, X11 client, PNG encoder) is
+//! written in this crate; these are only the operating system calls, so the
+//! binary has no dependency besides the C library every Linux system ships.
+
+#![allow(non_camel_case_types, dead_code)]
+
+pub use std::ffi::{c_char, c_int, c_long, c_ulong, c_void};
+
+pub type c_uchar = u8;
+pub type c_ushort = u16;
+pub type c_uint = u32;
+pub type size_t = usize;
+pub type ssize_t = isize;
+pub type off_t = i64;
+pub type pid_t = i32;
+pub type time_t = i64;
+pub type mode_t = u32;
+pub type socklen_t = u32;
+pub type sigset_t = [u64; 16];
+
+pub const O_RDONLY: c_int = 0;
+pub const O_WRONLY: c_int = 1;
+pub const O_RDWR: c_int = 2;
+pub const O_CREAT: c_int = 0o100;
+pub const O_EXCL: c_int = 0o200;
+pub const O_TRUNC: c_int = 0o1000;
+pub const O_APPEND: c_int = 0o2000;
+pub const O_NONBLOCK: c_int = 0o4000;
+pub const O_CLOEXEC: c_int = 0o2000000;
+
+pub const PROT_READ: c_int = 1;
+pub const PROT_WRITE: c_int = 2;
+pub const MAP_SHARED: c_int = 1;
+pub const MAP_PRIVATE: c_int = 2;
+pub const MAP_FIXED: c_int = 0x10;
+pub const MAP_ANONYMOUS: c_int = 0x20;
+pub const MAP_NORESERVE: c_int = 0x4000;
+pub const MAP_FAILED: *mut c_void = !0 as *mut c_void;
+pub const MADV_HUGEPAGE: c_int = 14;
+
+pub const CLOCK_MONOTONIC: c_int = 1;
+pub const CLOCK_REALTIME: c_int = 0;
+
+pub const EINTR: i32 = 4;
+pub const EAGAIN: i32 = 11;
+pub const ENOENT: i32 = 2;
+pub const EEXIST: i32 = 17;
+pub const EINVAL: i32 = 22;
+
+pub const SIG_BLOCK: c_int = 0;
+pub const SIG_SETMASK: c_int = 2;
+pub const SIGUSR1: c_int = 10;
+pub const SIGUSR2: c_int = 12;
+
+pub const AF_UNIX: c_int = 1;
+pub const AF_INET: c_int = 2;
+pub const SOCK_STREAM: c_int = 1;
+pub const SOCK_SEQPACKET: c_int = 5;
+pub const SHUT_RDWR: c_int = 2;
+pub const SOL_SOCKET: c_int = 1;
+pub const SO_REUSEADDR: c_int = 2;
+
+pub const F_GETFL: c_int = 3;
+pub const F_SETFL: c_int = 4;
+
+pub const POLLIN: c_short = 0x001;
+pub const POLLPRI: c_short = 0x002;
+pub const POLLOUT: c_short = 0x004;
+pub const POLLERR: c_short = 0x008;
+pub const POLLHUP: c_short = 0x010;
+
+pub type c_short = i16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct timespec {
+    pub tv_sec: time_t,
+    pub tv_nsec: c_long,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct pollfd {
+    pub fd: c_int,
+    pub events: c_short,
+    pub revents: c_short,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct sockaddr {
+    pub sa_family: c_ushort,
+    pub sa_data: [c_char; 14],
+}
+
+/// `sockaddr_un`: 2-byte family plus a 108-byte path.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct sockaddr_un {
+    pub sun_family: c_ushort,
+    pub sun_path: [c_char; 108],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct iovec {
+    pub iov_base: *mut c_void,
+    pub iov_len: size_t,
+}
+
+extern "C" {
+    pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    pub fn close(fd: c_int) -> c_int;
+    pub fn read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t;
+    pub fn write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t;
+    pub fn pread(fd: c_int, buf: *mut c_void, count: size_t, offset: off_t) -> ssize_t;
+    pub fn pwrite(fd: c_int, buf: *const c_void, count: size_t, offset: off_t) -> ssize_t;
+    pub fn mmap(
+        addr: *mut c_void,
+        len: size_t,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        offset: off_t,
+    ) -> *mut c_void;
+    pub fn munmap(addr: *mut c_void, len: size_t) -> c_int;
+    pub fn madvise(addr: *mut c_void, len: size_t, advice: c_int) -> c_int;
+    pub fn msync(addr: *mut c_void, len: size_t, flags: c_int) -> c_int;
+    pub fn clock_gettime(clk: c_int, tp: *mut timespec) -> c_int;
+    pub fn nanosleep(rqtp: *const timespec, rmtp: *mut timespec) -> c_int;
+    pub fn getpid() -> pid_t;
+    pub fn gettid() -> pid_t;
+    pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    pub fn pthread_kill(thread: c_ulong, sig: c_int) -> c_int;
+    pub fn pthread_self() -> c_ulong;
+    pub fn pthread_sigmask(how: c_int, set: *const sigset_t, oldset: *mut sigset_t) -> c_int;
+    pub fn sigfillset(set: *mut sigset_t) -> c_int;
+    pub fn poll(fds: *mut pollfd, nfds: c_ulong, timeout: c_int) -> c_int;
+    pub fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
+    pub fn connect(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int;
+    pub fn bind(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int;
+    pub fn listen(fd: c_int, backlog: c_int) -> c_int;
+    pub fn accept(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int;
+    pub fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t;
+    pub fn send(fd: c_int, buf: *const c_void, len: size_t, flags: c_int) -> c_int;
+    pub fn shutdown(fd: c_int, how: c_int) -> c_int;
+    pub fn setsockopt(fd: c_int, level: c_int, opt: c_int, val: *const c_void, len: socklen_t) -> c_int;
+    pub fn unlink(path: *const c_char) -> c_int;
+    pub fn shmget(key: c_int, size: size_t, flags: c_int) -> c_int;
+    pub fn shmat(id: c_int, addr: *const c_void, flags: c_int) -> *mut c_void;
+    pub fn shmctl(id: c_int, cmd: c_int, buf: *mut c_void) -> c_int;
+    pub fn getaddrinfo(node: *const c_char, service: *const c_char, hints: *const c_void, res: *mut *mut c_void) -> c_int;
+}
+
+/// Monotonic time in nanoseconds since an arbitrary point.
+#[inline]
+pub fn now_ns() -> u64 {
+    let mut ts = timespec::default();
+    // SAFETY: valid pointer to a timespec.
+    unsafe {
+        clock_gettime(CLOCK_MONOTONIC, &mut ts);
+    }
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// Wall clock time in nanoseconds since the Unix epoch.
+#[inline]
+pub fn realtime_ns() -> u64 {
+    let mut ts = timespec::default();
+    // SAFETY: valid pointer to a timespec.
+    unsafe {
+        clock_gettime(CLOCK_REALTIME, &mut ts);
+    }
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// Sleeps for `ns` nanoseconds (busy-free; may oversleep slightly).
+pub fn sleep_ns(ns: u64) {
+    let ts = timespec { tv_sec: (ns / 1_000_000_000) as time_t, tv_nsec: (ns % 1_000_000_000) as c_long };
+    // SAFETY: valid pointers (rmtp may be null).
+    unsafe {
+        nanosleep(&ts, std::ptr::null_mut());
+    }
+}
