@@ -18,12 +18,29 @@ pub const PCI_CONFIG_DATA: u16 = 0xcfc;
 /// Red Hat / virtio.
 pub const VIRTIO_VENDOR_ID: u16 = 0x1af4;
 
+/// The GSI each PCI interrupt link is wired to on this machine. Link A is
+/// the first pin of device 1, link B of device 2 and so on. The routing is
+/// fixed in the hardware model and published to the guest in the ACPI
+/// `_PRT` table; the interrupt line register of the devices is set to match.
+pub const INTX_LINK_GSI: [u32; 4] = [11, 10, 11, 10];
+
+/// The GSI that carries INTx# `pin` (1 = INTA# .. 4 = INTD#) of the device
+/// with number `device_number`, or `None` when the pin is not connected.
+pub fn intx_gsi(device_number: u8, pin: u8) -> Option<u32> {
+    if pin == 0 || pin > 4 {
+        return None;
+    }
+    let link = (device_number as usize + pin as usize - 1) & 3;
+    Some(INTX_LINK_GSI[link])
+}
+
 /// What a device needs to know after the guest wrote its configuration space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConfigInfo {
     /// The command register (0x04).
     pub command: u16,
-    /// The interrupt line register (0x3c): the GSI the guest routed INTx# to.
+    /// The interrupt line register (0x3c): kept for the guest's information;
+    /// routing follows the wiring of the machine, see [`intx_gsi`].
     pub interrupt_line: u8,
 }
 
@@ -70,12 +87,13 @@ impl PciConfig {
         let mut c = PciConfig { raw: [0; 256], wmask: [0; 256], w1cmask: [0; 256] };
         write_le(&mut c.raw, 0x00, dev.vendor_id() as u64, 2);
         write_le(&mut c.raw, 0x02, dev.device_id() as u64, 2);
-        write_le(&mut c.raw, 0x08, (((dev.class_code() << 8) | dev.revision_id() as u32) as u64), 4);
+        write_le(&mut c.raw, 0x08, u64::from((dev.class_code() << 8) | u32::from(dev.revision_id())), 4);
         // Status: medium device select timing.
         c.raw[0x07] = 0x02;
-        // Command: I/O and memory space, bus master, SERR# and interrupt disable are writable.
+        // Command: I/O and memory space, bus master, SERR# (bit 8) and interrupt
+        // disable (bit 10) are writable.
         c.wmask[0x04] = 0x47;
-        c.wmask[0x05] = 0x02;
+        c.wmask[0x05] = 0x04;
         // Status: master data parity error, target aborts, master abort,
         // system error and data parity error are write-1-to-clear.
         c.w1cmask[0x07] = 0xf9;
@@ -173,6 +191,8 @@ pub struct Slot {
     pub bars: [AtomicU64; 6],
     pub sizes: [u32; 6],
     pub device_number: u8,
+    /// Interrupt pin register (0x3d): 1 for INTA#, 0 when the device has none.
+    pub interrupt_pin: u8,
 }
 
 impl Slot {
@@ -180,13 +200,14 @@ impl Slot {
         self.cfg.lock().unwrap().info()
     }
 
-    /// INTx# is delivered on the line the guest chose, unless it disabled it.
+    /// The GSI the device's INTx# pin is wired to, unless the guest disabled
+    /// the interrupt. Routing is fixed by the wiring of the machine; what the
+    /// guest wrote into the interrupt line register does not change it.
     pub fn intx_gsi(&self, info: &ConfigInfo) -> Option<u32> {
         if info.command & COMMAND_INTX_DISABLE != 0 {
-            None
-        } else {
-            Some(info.interrupt_line as u32)
+            return None;
         }
+        intx_gsi(self.device_number, self.interrupt_pin)
     }
 }
 
@@ -216,15 +237,22 @@ impl PciBus {
         assert!(n < 32 && self.slots[n].is_none(), "PCI device number already used");
         let cfg = PciConfig::new(dev.as_ref());
         let sizes = dev.bar_sizes();
+        let interrupt_pin = cfg.get8(0x3d);
         let slot = Arc::new(Slot {
             dev,
             cfg: Mutex::new(cfg),
             bars: Default::default(),
             sizes,
             device_number,
+            interrupt_pin,
         });
         {
             let mut c = slot.cfg.lock().unwrap();
+            // The line register names the GSI the pin is wired to, as a
+            // firmware would have set it up.
+            if let Some(gsi) = intx_gsi(device_number, interrupt_pin) {
+                c.set8(0x3c, gsi as u8);
+            }
             let mut next = base;
             for i in 0..6 {
                 if sizes[i] > 0 {
@@ -282,7 +310,7 @@ impl PciBus {
         let mask = ((1u64 << (8 * size)) - 1) as u32;
         if port < PCI_CONFIG_DATA {
             // Writes of the address latch (byte lanes).
-            self.addr.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            self.addr.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
                 Some((old & !(mask << shift)) | ((val & mask) << shift))
             })
             .ok();
@@ -403,7 +431,7 @@ mod tests {
         assert_eq!(bus.mmio_read(0xd100_8000, 4), None, "outside the BAR");
         // Command register: writable bits only.
         cfg_write(&bus, 3, 0x04, 0xffff, 2);
-        assert_eq!(cfg_read(&bus, 3, 0x04, 2), 0x02_47);
+        assert_eq!(cfg_read(&bus, 3, 0x04, 2), 0x04_47, "bit 9 is reserved, bit 10 is interrupt disable");
         // Interrupt line is writable, the pin is not.
         cfg_write(&bus, 3, 0x3c, 0xffff_ffff, 4);
         assert_eq!(cfg_read(&bus, 3, 0x3c, 4), 0x0000_01ff, "line writable, pin INTA# fixed");

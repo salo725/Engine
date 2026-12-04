@@ -8,6 +8,7 @@
 mod bus;
 mod cpu;
 mod devices;
+mod virtio;
 mod sys;
 
 fn main() {
