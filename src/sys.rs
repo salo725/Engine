@@ -110,7 +110,43 @@ pub struct iovec {
     pub iov_len: size_t,
 }
 
+/// `struct stat` as the x86-64 ABI lays it out; only the fields the emulator
+/// reads are named, the rest is kept so the size is right (144 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Stat {
+    pub st_dev: u64,
+    pub st_ino: u64,
+    pub st_nlink: u64,
+    pub st_mode: u32,
+    pub st_uid: u32,
+    pub st_gid: u32,
+    __pad0: i32,
+    pub st_rdev: u64,
+    pub st_size: i64,
+    pub st_blksize: i64,
+    pub st_blocks: i64,
+    pub st_atime: timespec,
+    pub st_mtime: timespec,
+    pub st_ctime: timespec,
+    __reserved: [u64; 3],
+}
+
+impl Stat {
+    /// True for a regular file.
+    pub fn is_reg(&self) -> bool {
+        self.st_mode & 0o170_000 == 0o100_000
+    }
+
+    /// True for a block device.
+    pub fn is_blk(&self) -> bool {
+        self.st_mode & 0o170_000 == 0o060_000
+    }
+}
+
 extern "C" {
+    pub fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+    pub fn fstat(fd: c_int, buf: *mut Stat) -> c_int;
     pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     pub fn close(fd: c_int) -> c_int;
     pub fn read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t;
@@ -174,6 +210,43 @@ pub fn realtime_ns() -> u64 {
         clock_gettime(CLOCK_REALTIME, &mut ts);
     }
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// Opens a file; the error carries the operating system's reason.
+pub fn open_path(path: &std::ffi::CStr, flags: c_int) -> std::io::Result<c_int> {
+    // SAFETY: `path` is NUL-terminated and no third argument is consumed
+    // because no create mode is passed by the callers.
+    let fd = unsafe { open(path.as_ptr(), flags | O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+/// Reads the attributes of an open descriptor.
+pub fn fstat_fd(fd: c_int) -> std::io::Result<Stat> {
+    let mut st = Stat {
+        st_dev: 0,
+        st_ino: 0,
+        st_nlink: 0,
+        st_mode: 0,
+        st_uid: 0,
+        st_gid: 0,
+        __pad0: 0,
+        st_rdev: 0,
+        st_size: 0,
+        st_blksize: 0,
+        st_blocks: 0,
+        st_atime: timespec::default(),
+        st_mtime: timespec::default(),
+        st_ctime: timespec::default(),
+        __reserved: [0; 3],
+    };
+    // SAFETY: valid pointer to a fully sized `Stat`.
+    if unsafe { fstat(fd, &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
 }
 
 /// Sleeps for `ns` nanoseconds (busy-free; may oversleep slightly).
