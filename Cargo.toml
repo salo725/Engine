@@ -1,0 +1,24 @@
+[package]
+name = "engine"
+version = "0.1.0"
+edition = "2021"
+description = "Engine: a from-scratch Linux hypervisor/emulator for Android-x86 system images"
+license = "MIT"
+build = "build.rs"
+
+[[bin]]
+name = "engine"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = false
+strip = false
+
+[profile.dev]
+opt-level = 1

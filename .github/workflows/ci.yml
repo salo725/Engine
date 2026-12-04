@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Show toolchain
+        run: |
+          rustc --version
+          cargo --version
+          nproc
+          free -h
+      - name: Build (release)
+        run: cargo build --release --locked
+      - name: Unit tests
+        run: cargo test --release --locked
+      - name: Package
+        run: |
+          strip -s target/release/engine || true
+          mkdir -p dist
+          cp target/release/engine dist/engine
+          cp README.md dist/README.md
+          tar -C dist -czf engine-linux-x86_64.tar.gz engine README.md
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-linux-x86_64
+          path: |
+            dist/engine
+            engine-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  runner-probe:
+    name: Probe runner capabilities
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Probe KVM and CPU
+        run: |
+          echo "kernel: $(uname -r)"
+          ls -l /dev/kvm 2>&1 || true
+          grep -m1 -E 'model name' /proc/cpuinfo || true
+          grep -c -E '^flags' /proc/cpuinfo
+          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(vmx|svm|hypervisor)$' || true
