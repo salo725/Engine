@@ -9,6 +9,7 @@
 pub mod blk;
 pub mod chipset;
 pub mod gpu;
+pub mod i8042;
 pub mod pci;
 pub mod pm;
 pub mod rtc;
