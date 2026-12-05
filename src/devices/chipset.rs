@@ -27,8 +27,9 @@ const CONTROL_A_RESET: u8 = 0x01;
 const CONTROL_A_A20: u8 = 0x02;
 const CONTROL_A_WRITABLE: u8 = 0x4e;
 
-// Reset register: bit 1 resets the processor, bit 2 the whole machine.
-const RESET_BITS: u8 = 0x06;
+// Reset register: bit 1 resets the processor, bit 2 the whole machine. The
+// ACPI reset register of the FADT names the same port and value.
+pub const RESET_BITS: u8 = 0x06;
 
 /// The control ports that reset the machine or hold state the guest reads back.
 pub struct SystemPorts {
