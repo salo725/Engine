@@ -36,6 +36,7 @@
 static int try_long_mode(int vm, int vcpu, struct kvm_run *run, uint8_t *ram,
                          int odd_tr, int odd_apic, int odd_ldt)
 {
+    (void)vm;
     struct kvm_sregs sregs;
     if (ioctl(vcpu, KVM_GET_SREGS, &sregs) < 0) {
         printf("KVM_GET_SREGS failed: %s\n", strerror(errno));
@@ -242,6 +243,13 @@ int main(void)
                                              MAP_SHARED, fresh, 0);
             if (fresh_run == MAP_FAILED) {
                 printf("mmap of the run area failed: %s\n", strerror(errno));
+                return 1;
+            }
+            /* A processor other than the first waits for a start signal when
+               it is created; it is declared runnable here so that it runs. */
+            struct kvm_mp_state mp = { KVM_MP_STATE_RUNNABLE };
+            if (ioctl(fresh, KVM_SET_MP_STATE, &mp) < 0) {
+                printf("KVM_SET_MP_STATE (%d) failed: %s\n", 10 + variant, strerror(errno));
                 return 1;
             }
             struct kvm_cpuid2 *fresh_cpuid = calloc(1, sizeof(*fresh_cpuid) + 80 * sizeof(struct kvm_cpuid_entry2));
