@@ -664,4 +664,30 @@ mod tests {
         assert_eq!(leaf(&m, 0x4000_0001).unwrap().eax, 0x7b, "KVM leaves untouched");
         assert!(m.iter().any(|e| e.function == 7 && e.index == 1 && e.eax == 0));
     }
+
+    /// What the boot stub of the Android image's kernel (4.19.110, `req_flags`
+    /// of `arch/x86/boot/cpucheck.c`) demands: CPUID leaf 1 EDX bits 0 (FPU),
+    /// 5 (MSR), 6 (PAE), 8 (CMPXCHG8), 15 (CMOV), 24 (FXSR), 25 (SSE), 26
+    /// (SSE2) and leaf 0x80000001 EDX bit 29 (long mode). Read from the kernel
+    /// binary with `scripts/kernel_cpu_requirements.py`; the kernel does not
+    /// require SSE3 or 1 GiB pages.
+    const ANDROID_KERNEL_REQUIRES_LEAF1_EDX: u32 = (1 << 0) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 15) | (1 << 24) | (1 << 25) | (1 << 26);
+    const ANDROID_KERNEL_REQUIRES_8000_0001_EDX: u32 = 1 << 29;
+
+    #[test]
+    fn cpuid_model_keeps_every_feature_the_android_kernel_demands() {
+        // A host with every extended feature set, as KVM would report it.
+        let v = vec![
+            KvmCpuidEntry2 { function: 1, eax: 0x906ea, ebx: 0x10200800, ecx: u32::MAX, edx: u32::MAX, ..Default::default() },
+            KvmCpuidEntry2 { function: 0x8000_0001, eax: 0, ebx: 0, ecx: u32::MAX, edx: u32::MAX, ..Default::default() },
+        ];
+        let m = cpuid_model(v);
+        let l1 = leaf(&m, 1).unwrap();
+        assert_eq!(l1.edx & ANDROID_KERNEL_REQUIRES_LEAF1_EDX, ANDROID_KERNEL_REQUIRES_LEAF1_EDX);
+        let ext = leaf(&m, 0x8000_0001).unwrap();
+        assert_eq!(ext.edx & ANDROID_KERNEL_REQUIRES_8000_0001_EDX, ANDROID_KERNEL_REQUIRES_8000_0001_EDX);
+        // Not required by this kernel, but passed through when the host has them.
+        assert_eq!(ext.edx & (1 << 26), 1 << 26, "1 GiB pages");
+        assert_eq!(l1.ecx & (1 << 0), 1 << 0, "SSE3");
+    }
 }
