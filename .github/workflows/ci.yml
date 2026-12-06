@@ -57,8 +57,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Keep the image between runs
-        uses: actions/cache@v4
+      - name: Take the image from the cache
+        id: iso
+        uses: actions/cache/restore@v4
         with:
           path: work/iso/android-x86_64-9.0-r2.iso
           key: android-x86_64-9.0-r2.iso-f7eb8fc5
@@ -85,6 +86,12 @@ jobs:
             work/iso/serial.log
             work/iso/screen.png
           if-no-files-found: warn
+      - name: Keep the image for the next run
+        if: always() && steps.iso.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: work/iso/android-x86_64-9.0-r2.iso
+          key: ${{ steps.iso.outputs.cache-primary-key }}
 
   runner-probe:
     name: Probe runner capabilities

@@ -401,6 +401,17 @@ impl Kvm {
         Ok(Kvm { fd, run_map_size: n as usize })
     }
 
+    /// The processor features the kernel lets guests use. This is a request to
+    /// the driver itself (a "system ioctl" in the words of the KVM interface),
+    /// not to one virtual machine: a kernel answers it with `ENOTTY` when it is
+    /// sent to the descriptor of a virtual machine.
+    pub fn supported_cpuid(&self) -> io::Result<Vec<KvmCpuidEntry2>> {
+        let mut c = KvmCpuid2 { nent: MAX_CPUID as u32, ..Default::default() };
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_GET_SUPPORTED_CPUID, &mut c)?;
+        let n = (c.nent as usize).min(MAX_CPUID);
+        Ok(c.entries[..n].to_vec())
+    }
+
     pub fn create_vm(&self) -> io::Result<Vm> {
         let fd = ioctl(self.fd.as_raw_fd(), abi::KVM_CREATE_VM, ptr::null_mut())?;
         // SAFETY: KVM returned a fresh file descriptor.
@@ -465,13 +476,6 @@ impl Vm {
             return Err(io::Error::last_os_error());
         }
         Ok(Vcpu { fd: file, id, run_ptr: ptr as *mut u8, map_len: self.run_map_size })
-    }
-
-    pub fn supported_cpuid(&self) -> io::Result<Vec<KvmCpuidEntry2>> {
-        let mut c = KvmCpuid2 { nent: MAX_CPUID as u32, ..Default::default() };
-        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_GET_SUPPORTED_CPUID, &mut c)?;
-        let n = (c.nent as usize).min(MAX_CPUID);
-        Ok(c.entries[..n].to_vec())
     }
 
     /// Drives one input line of the in-kernel interrupt controller.

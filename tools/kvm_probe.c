@@ -81,7 +81,8 @@ int main(void)
     const __u32 leaves = 80;
     struct kvm_cpuid2 *cpuid = calloc(1, sizeof(*cpuid) + leaves * sizeof(struct kvm_cpuid_entry2));
     cpuid->nent = leaves;
-    STEP("KVM_GET_SUPPORTED_CPUID", ioctl(vm, KVM_GET_SUPPORTED_CPUID, cpuid));
+    /* A request to the driver itself, not to the virtual machine. */
+    STEP("KVM_GET_SUPPORTED_CPUID", ioctl(kvm, KVM_GET_SUPPORTED_CPUID, cpuid));
     STEP("KVM_SET_CPUID2", ioctl(vcpu, KVM_SET_CPUID2, cpuid));
 
     /* 64-bit protected mode, no paging: segments only, so that the first

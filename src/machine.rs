@@ -630,6 +630,7 @@ pub struct Machine {
     /// Where the kernel, its ramdisk and the command line were placed.
     pub layout: Option<BootLayout>,
     control: Arc<Control>,
+    kvm: Kvm,
     vm: Arc<Vm>,
     vcpu: Option<Vcpu>,
 }
@@ -650,8 +651,8 @@ impl Machine {
 
         let kvm = Kvm::open().map_err(MachineError::NoKvm)?;
         let vm = Arc::new(MachineError::kvm(kvm.create_vm(), "creating the virtual machine")?);
-        // The machine keeps its own descriptor; the driver's is not needed again.
-        drop(kvm);
+        // The descriptor of the driver stays: the processor features the host
+        // allows are asked for from it, not from the virtual machine.
 
         let mut mem = GuestMemory::new();
         for &(start, len) in &ram {
@@ -691,6 +692,7 @@ impl Machine {
             serial_log,
             layout: None,
             control,
+            kvm,
             vm,
             vcpu: None,
         })
@@ -702,7 +704,7 @@ impl Machine {
     pub fn start(&mut self, kernel: &[u8], initrd: &[u8], cmdline: &str) -> Result<(), MachineError> {
         let layout = boot::load(&self.mem, kernel, initrd, cmdline).map_err(MachineError::Boot)?;
         let vcpu = MachineError::kvm(self.vm.create_vcpu(0), "creating the virtual processor")?;
-        let cpuid = cpuid_model(MachineError::kvm(self.vm.supported_cpuid(), "reading the processor features the host allows")?);
+        let cpuid = cpuid_model(MachineError::kvm(self.kvm.supported_cpuid(), "reading the processor features the host allows")?);
         MachineError::kvm(vcpu.set_cpuid2(&cpuid), "setting the processor features of the guest")?;
         let gdt_len = boot::boot_gdt().len() as u16 - 1;
         MachineError::kvm(
