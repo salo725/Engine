@@ -99,8 +99,9 @@ pub fn ram_areas(total: u64) -> Vec<(u64, u64)> {
 pub enum MachineError {
     /// `/dev/kvm` could not be opened.
     NoKvm(io::Error),
-    /// The kernel's virtualisation interface rejected a request.
-    Kvm(io::Error),
+    /// The kernel's virtualisation interface rejected a request; `what` names
+    /// the step it belonged to.
+    Kvm { what: &'static str, err: io::Error },
     /// The host could not provide the guest memory.
     Memory(io::Error),
     /// The guest memory size is outside what the machine supports (in MiB).
@@ -117,7 +118,7 @@ impl fmt::Display for MachineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MachineError::NoKvm(err) => write!(f, "cannot open /dev/kvm: {err}"),
-            MachineError::Kvm(err) => write!(f, "KVM: {err}"),
+            MachineError::Kvm { what, err } => write!(f, "{what}: {err}"),
             MachineError::Memory(err) => write!(f, "guest memory: {err}"),
             MachineError::MemorySize(mib) => {
                 write!(f, "{mib} MiB of memory is not supported (between {MIN_MEMORY_MIB} MiB and {MAX_MEMORY_MIB} MiB)")
@@ -126,6 +127,14 @@ impl fmt::Display for MachineError {
             MachineError::Boot(err) => write!(f, "the kernel could not be loaded: {err}"),
             MachineError::Firmware(err) => write!(f, "{err}"),
         }
+    }
+}
+
+impl MachineError {
+    /// The error of a request to the virtualisation interface, with the step
+    /// it belonged to.
+    fn kvm<T>(result: io::Result<T>, what: &'static str) -> Result<T, MachineError> {
+        result.map_err(|err| MachineError::Kvm { what, err })
     }
 }
 
@@ -640,7 +649,7 @@ impl Machine {
         let ram = ram_areas(config.memory_bytes());
 
         let kvm = Kvm::open().map_err(MachineError::NoKvm)?;
-        let vm = Arc::new(kvm.create_vm().map_err(MachineError::Kvm)?);
+        let vm = Arc::new(MachineError::kvm(kvm.create_vm(), "creating the virtual machine")?);
         // The machine keeps its own descriptor; the driver's is not needed again.
         drop(kvm);
 
@@ -654,12 +663,12 @@ impl Machine {
             let (ptr, ..) = mem
                 .area_ptr(start)
                 .ok_or_else(|| MachineError::Memory(io::Error::other("a RAM area is missing")))?;
-            vm.set_memory(slot as u32, start, len, ptr).map_err(MachineError::Kvm)?;
+            MachineError::kvm(vm.set_memory(slot as u32, start, len, ptr), "registering the guest memory")?;
         }
         // The interrupt controllers, the I/O APIC and the timer live in the
         // kernel: a device interrupt is a line change, not an exit.
-        vm.create_irqchip().map_err(MachineError::Kvm)?;
-        vm.create_pit2().map_err(MachineError::Kvm)?;
+        MachineError::kvm(vm.create_irqchip(), "creating the interrupt controller")?;
+        MachineError::kvm(vm.create_pit2(), "creating the timer")?;
 
         let irq: Arc<dyn IrqChip> = Arc::new(KvmIrqChip::new(Arc::clone(&vm), Arc::new(IrqLines::new())));
         let control = Arc::new(Control::default());
@@ -692,13 +701,14 @@ impl Machine {
     /// state the 64-bit entry point of the kernel expects.
     pub fn start(&mut self, kernel: &[u8], initrd: &[u8], cmdline: &str) -> Result<(), MachineError> {
         let layout = boot::load(&self.mem, kernel, initrd, cmdline).map_err(MachineError::Boot)?;
-        let vcpu = self.vm.create_vcpu(0).map_err(MachineError::Kvm)?;
-        let cpuid = cpuid_model(self.vm.supported_cpuid().map_err(MachineError::Kvm)?);
-        vcpu.set_cpuid2(&cpuid).map_err(MachineError::Kvm)?;
+        let vcpu = MachineError::kvm(self.vm.create_vcpu(0), "creating the virtual processor")?;
+        let cpuid = cpuid_model(MachineError::kvm(self.vm.supported_cpuid(), "reading the processor features the host allows")?);
+        MachineError::kvm(vcpu.set_cpuid2(&cpuid), "setting the processor features of the guest")?;
         let gdt_len = boot::boot_gdt().len() as u16 - 1;
-        vcpu
-            .boot_long_mode(layout.entry, layout.boot_params, layout.gdt, gdt_len, layout.page_tables)
-            .map_err(MachineError::Kvm)?;
+        MachineError::kvm(
+            vcpu.boot_long_mode(layout.entry, layout.boot_params, layout.gdt, gdt_len, layout.page_tables),
+            "setting the entry state of the virtual processor",
+        )?;
         self.layout = Some(layout);
         self.vcpu = Some(vcpu);
         Ok(())

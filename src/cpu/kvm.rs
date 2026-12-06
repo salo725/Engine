@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::bus::{IrqChip, IrqLines};
 use crate::sys::{self, c_int, c_ulong, c_void};
@@ -320,16 +320,59 @@ impl KvmRun {
 
 // ---- ioctl helpers ----------------------------------------------------------
 
+/// Whether every request to the virtualisation interface is reported on the
+/// standard error, with what the kernel answered. Set the environment variable
+/// `ENGINE_KVM_TRACE` to turn it on.
+fn trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ENGINE_KVM_TRACE").is_some())
+}
+
+/// Name of a request to the virtualisation interface, for the trace.
+fn request_name(req: c_ulong) -> &'static str {
+    match req {
+        r if r == abi::KVM_GET_API_VERSION => "KVM_GET_API_VERSION",
+        r if r == abi::KVM_CREATE_VM => "KVM_CREATE_VM",
+        r if r == abi::KVM_CHECK_EXTENSION => "KVM_CHECK_EXTENSION",
+        r if r == abi::KVM_GET_VCPU_MMAP_SIZE => "KVM_GET_VCPU_MMAP_SIZE",
+        r if r == abi::KVM_GET_SUPPORTED_CPUID => "KVM_GET_SUPPORTED_CPUID",
+        r if r == abi::KVM_CREATE_VCPU => "KVM_CREATE_VCPU",
+        r if r == abi::KVM_SET_USER_MEMORY_REGION => "KVM_SET_USER_MEMORY_REGION",
+        r if r == abi::KVM_CREATE_IRQCHIP => "KVM_CREATE_IRQCHIP",
+        r if r == abi::KVM_IRQ_LINE => "KVM_IRQ_LINE",
+        r if r == abi::KVM_CREATE_PIT2 => "KVM_CREATE_PIT2",
+        r if r == abi::KVM_RUN => "KVM_RUN",
+        r if r == abi::KVM_GET_REGS => "KVM_GET_REGS",
+        r if r == abi::KVM_SET_REGS => "KVM_SET_REGS",
+        r if r == abi::KVM_GET_SREGS => "KVM_GET_SREGS",
+        r if r == abi::KVM_SET_SREGS => "KVM_SET_SREGS",
+        r if r == abi::KVM_SET_MSRS => "KVM_SET_MSRS",
+        r if r == abi::KVM_SET_CPUID2 => "KVM_SET_CPUID2",
+        r if r == abi::KVM_SET_TSC_KHZ => "KVM_SET_TSC_KHZ",
+        r if r == abi::KVM_SET_GUEST_DEBUG => "KVM_SET_GUEST_DEBUG",
+        _ => "an unknown request",
+    }
+}
+
 fn ioctl(fd: RawFd, req: c_ulong, arg: *mut c_void) -> io::Result<c_int> {
     loop {
         // SAFETY: the caller passes a valid (possibly null) argument for `req`.
         let r = unsafe { sys::ioctl(fd, req, arg) };
         if r >= 0 {
+            if trace() {
+                eprintln!("engine: kvm {} -> {r}", request_name(req));
+            }
             return Ok(r);
         }
         let e = io::Error::last_os_error();
         if e.kind() != io::ErrorKind::Interrupted {
+            if trace() {
+                eprintln!("engine: kvm {} -> {e}", request_name(req));
+            }
             return Err(e);
+        }
+        if trace() {
+            eprintln!("engine: kvm {} -> interrupted, asked again", request_name(req));
         }
     }
 }
@@ -493,7 +536,12 @@ impl Vcpu {
         // only writes inside it.
         let r = unsafe { sys::ioctl(self.fd.as_raw_fd(), abi::KVM_RUN, self.run_ptr as *mut c_void) };
         if r < 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                // The wake-up signal is expected; anything else deserves a name.
+                return Err(io::Error::new(err.kind(), format!("KVM_RUN: {err}")));
+            }
+            return Err(err);
         }
         Ok(KvmRun { base: self.run_ptr })
     }
@@ -718,6 +766,36 @@ mod tests {
 
     fn leaf(v: &[KvmCpuidEntry2], function: u32) -> Option<&KvmCpuidEntry2> {
         v.iter().find(|e| e.function == function && e.index == 0)
+    }
+
+    /// The trace names every request the engine sends.
+    #[test]
+    fn every_request_has_its_name() {
+        for req in [
+            abi::KVM_GET_API_VERSION,
+            abi::KVM_CREATE_VM,
+            abi::KVM_GET_VCPU_MMAP_SIZE,
+            abi::KVM_GET_SUPPORTED_CPUID,
+            abi::KVM_CREATE_VCPU,
+            abi::KVM_SET_USER_MEMORY_REGION,
+            abi::KVM_CREATE_IRQCHIP,
+            abi::KVM_IRQ_LINE,
+            abi::KVM_CREATE_PIT2,
+            abi::KVM_RUN,
+            abi::KVM_GET_REGS,
+            abi::KVM_SET_REGS,
+            abi::KVM_GET_SREGS,
+            abi::KVM_SET_SREGS,
+            abi::KVM_SET_MSRS,
+            abi::KVM_SET_CPUID2,
+            abi::KVM_SET_TSC_KHZ,
+            abi::KVM_SET_GUEST_DEBUG,
+        ] {
+            let name = request_name(req);
+            assert!(name.starts_with("KVM_") && name.len() > 4, "{req:#x} is {name}");
+            assert_eq!(request_name(req + 0x100), "an unknown request");
+        }
+        assert_eq!(request_name(0), "an unknown request");
     }
 
     #[test]

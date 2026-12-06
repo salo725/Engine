@@ -68,8 +68,14 @@ jobs:
         run: |
           ls -l /dev/kvm
           sudo chmod 666 /dev/kvm
+      - name: Reference check of the virtualisation interface
+        run: |
+          cc -Wall -Wextra -o /tmp/kvm_probe tools/kvm_probe.c
+          /tmp/kvm_probe
       - name: Boot the image and wait for the stop text
         run: scripts/boot_test.sh target/release/engine
+        env:
+          ENGINE_KVM_TRACE: "1"
       - name: Serial log and screenshot
         if: always()
         uses: actions/upload-artifact@v4
