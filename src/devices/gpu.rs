@@ -443,7 +443,7 @@ mod tests {
     /// descriptors, and returns what the device wrote for its answer.
     fn send(gpu: &VirtioGpu, mem: &GuestMemory, queue: u16, req: &[u8], split: Option<usize>) -> u32 {
         let mut descs = Vec::new();
-        let mut next;
+        let next;
         match split {
             Some(at) => {
                 descs.push(Desc { addr: 0x100, len: at as u32, flags: DESC_F_NEXT, next: 1 });

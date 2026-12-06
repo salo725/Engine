@@ -118,7 +118,7 @@ impl fmt::Display for BootError {
             BootError::NotA64BitKernel => write!(f, "the kernel has no 64-bit entry point"),
             BootError::NoRoomForKernel => write!(f, "not enough memory below 4 GiB for the kernel"),
             BootError::NoRoomForInitrd => write!(f, "not enough memory for the initial ramdisk"),
-            BootError::TooMuchMemory => write!(f, "too much memory for the first page tables (at most 63 GiB)"),
+            BootError::TooMuchMemory => write!(f, "too much memory for the first page tables (at most 61 GiB)"),
             BootError::MemoryUnavailable => write!(f, "guest memory could not be written"),
         }
     }
@@ -300,10 +300,11 @@ pub fn page_tables(areas: &[(u64, u64)]) -> Result<Vec<u8>, BootError> {
             }
         }
     }
-    // The level-4 table has one entry; the area set aside for the tables has
-    // room for 62 level-2 tables.
+    // The level-4 table has one entry; the area set aside for the tables ends
+    // below the ACPI root pointer at 0xe0000, which leaves room for 61
+    // level-2 tables (61 GiB with the RAM layout of the machine).
     match dirs.last() {
-        Some(&last) if last < 512 && dirs.len() <= 62 => {}
+        Some(&last) if last < 512 && dirs.len() <= 61 => {}
         _ => return Err(BootError::TooMuchMemory),
     }
     let mut tables = vec![0u8; (2 + dirs.len()) * PAGE as usize];
@@ -640,6 +641,11 @@ mod tests {
         assert_eq!(entry(6, 10), 0);
         assert_eq!(page_tables(&[]), Err(BootError::TooMuchMemory));
         assert_eq!(page_tables(&[(0, 64 << 30)]), Err(BootError::TooMuchMemory));
+        // 61 GiB-covering tables end at 0xe0000, where the firmware tables
+        // begin; one more would run into them.
+        let full = page_tables(&[(0, 61 << 30)]).unwrap();
+        assert_eq!(PAGE_TABLES_ADDR + full.len() as u64, crate::firmware::RSDP_ADDR);
+        assert_eq!(page_tables(&[(0, 62 << 30)]), Err(BootError::TooMuchMemory));
         assert_eq!(page_tables(&[(0x200_0000_0000, 1 << 20)]), Err(BootError::TooMuchMemory));
         assert_eq!(page_tables(&[(0, 1 << 30)]).unwrap().len(), (3 * PAGE) as usize);
     }
