@@ -100,11 +100,13 @@ int main(void)
     STEP("KVM_SET_SREGS", ioctl(vcpu, KVM_SET_SREGS, &sregs));
 
     /* The guest writes 0x5a to port 0x3f8, then halts. */
-    ram[0] = 0xb0;           /* mov al, 0x5a */
-    ram[1] = 0x5a;
-    ram[2] = 0xe6;           /* out 0x3f8, al */
-    ram[3] = 0xf8;
-    ram[4] = 0xf4;           /* hlt */
+    static const uint8_t code[] = {
+        0x66, 0xba, 0xf8, 0x03, /* mov dx, 0x3f8 (the port must go through dx) */
+        0xb0, 0x5a,             /* mov al, 0x5a */
+        0xee,                   /* out dx, al */
+        0xf4,                   /* hlt */
+    };
+    memcpy(ram, code, sizeof(code));
 
     struct kvm_regs regs;
     memset(&regs, 0, sizeof(regs));
