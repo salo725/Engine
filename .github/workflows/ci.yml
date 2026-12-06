@@ -50,6 +50,36 @@ jobs:
             engine-linux-x86_64.tar.gz
           if-no-files-found: error
 
+  boot:
+    name: Boot the Android-x86 image
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Keep the image between runs
+        uses: actions/cache@v4
+        with:
+          path: work/iso/android-x86_64-9.0-r2.iso
+          key: android-x86_64-9.0-r2.iso-f7eb8fc5
+      - name: Build (release)
+        run: cargo build --release --locked
+      - name: Open the virtualisation interface of the kernel
+        run: |
+          ls -l /dev/kvm
+          sudo chmod 666 /dev/kvm
+      - name: Boot the image and wait for the stop text
+        run: scripts/boot_test.sh target/release/engine
+      - name: Serial log and screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-log
+          path: |
+            work/iso/serial.log
+            work/iso/screen.png
+          if-no-files-found: warn
+
   runner-probe:
     name: Probe runner capabilities
     runs-on: ubuntu-24.04

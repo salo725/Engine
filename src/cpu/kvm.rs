@@ -485,9 +485,16 @@ impl Vcpu {
         self.id
     }
 
-    /// Runs guest code until the next exit.
+    /// Runs guest code until the next exit. A signal that reaches this thread
+    /// ends the run with an `Interrupted` error instead (the machine uses one
+    /// to wake a halted processor); the caller then runs again.
     pub fn run(&self) -> io::Result<KvmRun> {
-        ioctl(self.fd.as_raw_fd(), abi::KVM_RUN, self.run_ptr as *mut c_void)?;
+        // SAFETY: the run page is mapped for the life of the vCPU and KVM
+        // only writes inside it.
+        let r = unsafe { sys::ioctl(self.fd.as_raw_fd(), abi::KVM_RUN, self.run_ptr as *mut c_void) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok(KvmRun { base: self.run_ptr })
     }
 

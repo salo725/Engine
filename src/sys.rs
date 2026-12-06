@@ -50,9 +50,13 @@ pub const EEXIST: i32 = 17;
 pub const EINVAL: i32 = 22;
 
 pub const SIG_BLOCK: c_int = 0;
+pub const SIG_UNBLOCK: c_int = 1;
 pub const SIG_SETMASK: c_int = 2;
 pub const SIGUSR1: c_int = 10;
 pub const SIGUSR2: c_int = 12;
+
+/// Restart interrupted system calls after the handler returns.
+pub const SA_RESTART: c_int = 0x1000_0000;
 
 pub const AF_UNIX: c_int = 1;
 pub const AF_INET: c_int = 2;
@@ -110,6 +114,22 @@ pub struct iovec {
     pub iov_len: size_t,
 }
 
+/// `struct sigaction` as the C library lays it out for x86-64.
+#[repr(C)]
+pub struct SigAction {
+    /// Handler address, or `SIG_IGN` (1) / `SIG_DFL` (0).
+    pub handler: usize,
+    pub mask: sigset_t,
+    pub flags: c_int,
+    pub restorer: usize,
+}
+
+impl Default for SigAction {
+    fn default() -> Self {
+        SigAction { handler: 0, mask: [0; 16], flags: 0, restorer: 0 }
+    }
+}
+
 /// `struct stat` as the x86-64 ABI lays it out; only the fields the emulator
 /// reads are named, the rest is kept so the size is right (144 bytes).
 #[repr(C)]
@@ -146,6 +166,7 @@ impl Stat {
 
 extern "C" {
     pub fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+    pub fn sigaction(sig: c_int, act: *const SigAction, old: *mut SigAction) -> c_int;
     pub fn fstat(fd: c_int, buf: *mut Stat) -> c_int;
     pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     pub fn close(fd: c_int) -> c_int;
@@ -255,5 +276,83 @@ pub fn sleep_ns(ns: u64) {
     // SAFETY: valid pointers (rmtp may be null).
     unsafe {
         nanosleep(&ts, std::ptr::null_mut());
+    }
+}
+
+/// The signal that takes a virtual processor out of a halted `KVM_RUN`.
+pub const WAKE_SIGNAL: c_int = SIGUSR1;
+
+/// A signal set holding only `sig`. Signal `n` owns bit `n - 1` of the set.
+fn signal_set(sig: c_int) -> sigset_t {
+    let mut set = [0u64; 16];
+    set[((sig - 1) / 64) as usize] = 1u64 << ((sig - 1) % 64);
+    set
+}
+
+/// Changes which signals the calling thread blocks, as `pthread_sigmask`.
+pub fn thread_mask(how: c_int, sig: c_int) -> std::io::Result<()> {
+    let set = signal_set(sig);
+    // SAFETY: valid pointer to a 128-byte signal set.
+    let r = unsafe { pthread_sigmask(how, &set, std::ptr::null_mut()) };
+    if r != 0 {
+        return Err(std::io::Error::from_raw_os_error(r));
+    }
+    Ok(())
+}
+
+/// Gives `sig` the disposition `handler` (`0` default, `1` ignore) for the
+/// whole process; interrupted system calls are restarted.
+pub fn set_signal_handler(sig: c_int, handler: extern "C" fn(c_int)) -> std::io::Result<()> {
+    let act = SigAction { handler: handler as usize, mask: [0; 16], flags: SA_RESTART, restorer: 0 };
+    // SAFETY: valid pointer to a fully sized `SigAction`.
+    if unsafe { sigaction(sig, &act, std::ptr::null_mut()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Identifier of the calling thread, for [`thread_signal`].
+pub fn thread_id() -> c_ulong {
+    // SAFETY: no arguments.
+    unsafe { pthread_self() }
+}
+
+/// Sends `sig` to the thread `thread` (the wake-up of a halted processor).
+pub fn thread_signal(thread: c_ulong, sig: c_int) {
+    // SAFETY: a thread identifier obtained from `thread_id`.
+    unsafe {
+        pthread_kill(thread, sig);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    extern "C" fn note(_sig: c_int) {
+        RECEIVED.store(true, Ordering::SeqCst);
+    }
+
+    static RECEIVED: AtomicBool = AtomicBool::new(false);
+
+    /// The wake-up mechanism of the virtual processor: the signal is blocked
+    /// where it must not interrupt anything, and the handler runs as soon as
+    /// the thread allows it.
+    #[test]
+    fn a_blocked_signal_arrives_when_unblocked() {
+        set_signal_handler(WAKE_SIGNAL, note).unwrap();
+        RECEIVED.store(false, Ordering::SeqCst);
+        thread_mask(SIG_BLOCK, WAKE_SIGNAL).unwrap();
+        thread_signal(thread_id(), WAKE_SIGNAL);
+        sleep_ns(20_000_000);
+        assert!(!RECEIVED.load(Ordering::SeqCst), "a blocked signal stays pending");
+        thread_mask(SIG_UNBLOCK, WAKE_SIGNAL).unwrap();
+        assert!(RECEIVED.load(Ordering::SeqCst), "the handler ran once unblocked");
+        // After that the signal is free to interrupt this thread again.
+        RECEIVED.store(false, Ordering::SeqCst);
+        thread_signal(thread_id(), WAKE_SIGNAL);
+        sleep_ns(20_000_000);
+        assert!(RECEIVED.load(Ordering::SeqCst));
     }
 }

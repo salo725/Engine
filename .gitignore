@@ -1,4 +1,5 @@
 /target
+/work/
 *.iso
 *.img
 *.png
