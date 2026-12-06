@@ -579,13 +579,87 @@ impl Vcpu {
             tr: KvmSegment { limit: 0xffff, type_: 0x0b, present: 1, db: 1, ..Default::default() },
             ldt: KvmSegment { unusable: 1, ..Default::default() },
             cr0: 0x31, // protection enabled, error reporting native, extension type
-            apic_base: 0xfee0_0100, // local APIC at 0xfee00000, bootstrap CPU
+            apic_base: APIC_BASE_BSP,
             ..Default::default()
         };
         self.set_sregs(&sregs)?;
         let regs = KvmRegs { rip: entry as u64, rsi: boot_params as u64, rbx: boot_params as u64, rflags: 2, ..Default::default() };
         self.set_regs(&regs)
     }
+
+    /// Puts the CPU in the state the 64-bit entry point of a Linux kernel
+    /// expects: long mode with paging, the flat segments of the GDT at `gdt`
+    /// (selectors 0x10 for code and 0x18 for data), the page tables in `cr3`,
+    /// interrupts off, and the address of the boot parameters in `rsi`.
+    pub fn boot_long_mode(&self, entry: u64, boot_params: u64, gdt: u64, gdt_len: u16, cr3: u64) -> io::Result<()> {
+        self.set_sregs(&long_mode_sregs(gdt, gdt_len, cr3))?;
+        self.set_regs(&long_mode_regs(entry, boot_params))
+    }
+}
+
+/// Local APIC of the bootstrap CPU: at its default address, enabled, marked as
+/// the processor that booted.
+const APIC_BASE_BSP: u64 = 0xfee0_0900;
+
+/// Control registers of the kernel's own 32-bit entry path, which the 64-bit
+/// entry path relies on the loader for: protected mode, paging, native error
+/// reporting, write protection and alignment checking.
+const CR0_LONG_MODE: u64 = 1 << 0 | 1 << 1 | 1 << 4 | 1 << 5 | 1 << 16 | 1 << 18 | 1 << 31;
+/// Physical-address extensions (required by long mode), global pages, and
+/// SSE for the operating system.
+const CR4_LONG_MODE: u64 = 1 << 5 | 1 << 7 | 1 << 9 | 1 << 10;
+/// System-call extensions, long mode enabled and active.
+const EFER_LONG_MODE: u64 = 1 << 0 | 1 << 8 | 1 << 10;
+
+/// Selector of the code segment in the GDT of the boot entry.
+pub const BOOT_CS: u16 = 0x10;
+/// Selector of the data segments in the GDT of the boot entry.
+pub const BOOT_DS: u16 = 0x18;
+
+/// The system registers of the 64-bit boot entry: long mode with the page
+/// tables at `cr3` and the segments of the GDT at `gdt`.
+pub fn long_mode_sregs(gdt: u64, gdt_len: u16, cr3: u64) -> KvmSregs {
+    const CODE: u8 = 0x0b; // present, code, execute/read/accessed
+    const DATA: u8 = 0x03; // present, data, read/write/accessed
+    let seg = |selector: u16, kind: u8, long: u8| KvmSegment {
+        base: 0,
+        limit: u32::MAX,
+        selector,
+        type_: kind,
+        present: 1,
+        dpl: 0,
+        db: 0,
+        s: 1,
+        l: long,
+        g: 1,
+        avl: 0,
+        unusable: 0,
+        padding: 0,
+    };
+    KvmSregs {
+        cs: seg(BOOT_CS, CODE, 1),
+        ds: seg(BOOT_DS, DATA, 0),
+        es: seg(BOOT_DS, DATA, 0),
+        fs: seg(BOOT_DS, DATA, 0),
+        gs: seg(BOOT_DS, DATA, 0),
+        ss: seg(BOOT_DS, DATA, 0),
+        // A 32-bit busy TSS with no table behind it: the guest loads its own.
+        tr: KvmSegment { limit: 0xffff, type_: 0x0b, present: 1, db: 1, ..Default::default() },
+        ldt: KvmSegment { unusable: 1, ..Default::default() },
+        // No interrupt table: interrupts stay off until the guest loads one.
+        gdt: KvmDtable { base: gdt, limit: gdt_len, ..Default::default() },
+        cr0: CR0_LONG_MODE,
+        cr3,
+        cr4: CR4_LONG_MODE,
+        efer: EFER_LONG_MODE,
+        apic_base: APIC_BASE_BSP,
+        ..Default::default()
+    }
+}
+
+/// The general registers of the 64-bit boot entry.
+pub fn long_mode_regs(entry: u64, boot_params: u64) -> KvmRegs {
+    KvmRegs { rip: entry, rsi: boot_params, rflags: 2, ..Default::default() }
 }
 
 /// Narrows what KVM would expose to features every host can honour and the
@@ -689,5 +763,37 @@ mod tests {
         // Not required by this kernel, but passed through when the host has them.
         assert_eq!(ext.edx & (1 << 26), 1 << 26, "1 GiB pages");
         assert_eq!(l1.ecx & (1 << 0), 1 << 0, "SSE3");
+    }
+
+    /// The state the 64-bit entry of a kernel asks for (Documentation/x86/
+    /// boot.txt): long mode with paging, 64-bit code at 0x10 and data at
+    /// 0x18, both flat, interrupts off, the boot parameters in `rsi`.
+    #[test]
+    fn long_mode_entry_state() {
+        let s = long_mode_sregs(0xa_0000, 31, 0xa_1000);
+        assert_eq!(s.cr0 & ((1 << 0) | (1 << 31)), (1 << 0) | (1 << 31), "protected mode and paging");
+        assert_eq!(s.cr4 & (1 << 5), 1 << 5, "PAE");
+        assert_eq!(s.efer & ((1 << 8) | (1 << 10)), (1 << 8) | (1 << 10), "long mode enabled and active");
+        assert_eq!(s.cr3, 0xa_1000);
+        assert_eq!(s.cs.selector, 0x10);
+        assert_eq!(s.cs.l, 1);
+        assert_eq!(s.cs.db, 0, "a 64-bit code segment has no default size");
+        assert_eq!(s.cs.type_ & 0x08, 0x08, "execute/read");
+        for seg in [s.ds, s.es, s.fs, s.gs, s.ss] {
+            assert_eq!(seg.selector, 0x18);
+            assert_eq!(seg.l, 0);
+            assert_eq!(seg.type_ & 0x02, 0x02, "read/write");
+        }
+        for seg in [s.cs, s.ds, s.es, s.fs, s.gs, s.ss] {
+            assert_eq!((seg.base, seg.limit, seg.g, seg.present, seg.unusable), (0, u32::MAX, 1, 1, 0));
+        }
+        assert_eq!((s.gdt.base, s.gdt.limit), (0xa_0000, 31));
+        assert_eq!((s.idt.base, s.idt.limit), (0, 0));
+        assert_eq!(s.apic_base & 0x900, 0x900, "APIC enabled, bootstrap CPU");
+        assert_eq!(s.interrupt_bitmap, [0; 4]);
+        let r = long_mode_regs(0x100_0200, 0x7000);
+        assert_eq!((r.rip, r.rsi), (0x100_0200, 0x7000));
+        assert_eq!(r.rflags & 2, 2);
+        assert_eq!(r.rflags & 0x200, 0, "interrupts off");
     }
 }

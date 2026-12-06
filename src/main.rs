@@ -5,6 +5,7 @@
 //! the hardware virtualisation extensions of the CPU (`/dev/kvm`) or the
 //! interpreter written in this crate when those are not available.
 
+mod boot;
 mod bus;
 mod cpu;
 mod devices;
