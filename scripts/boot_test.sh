@@ -45,9 +45,10 @@ rm -f "$DIR/serial.log" "$DIR/screen.png"
 echo "boot test: starting the guest; it passes when the serial port says: $UNTIL"
 status=0
 # The engine stops itself at the time limit; the outer limit only catches an
-# engine that no longer answers.
+# engine that no longer answers. initcall_debug makes the kernel name every
+# driver probe it starts, so a guest that stops mid-boot says which one.
 timeout --kill-after=30 "$((SECONDS_LIMIT + 120))" "$ENGINE" run "$DIR/$NAME" \
-  --timeout "$SECONDS_LIMIT" --until "$UNTIL" \
+  --timeout "$SECONDS_LIMIT" --until "$UNTIL" --append initcall_debug \
   --serial-log "$DIR/serial.log" --screenshot "$DIR/screen.png" || status=$?
 
 echo "boot test: the engine exited with status $status; the serial port said:"
