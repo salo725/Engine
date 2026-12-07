@@ -362,23 +362,26 @@ fn request_name(req: c_ulong) -> &'static str {
 }
 
 fn ioctl(fd: RawFd, req: c_ulong, arg: *mut c_void) -> io::Result<c_int> {
+    // The interrupt lines change all the time; naming them one by one would
+    // bury everything else in the trace.
+    let quiet = req == abi::KVM_IRQ_LINE || req == abi::KVM_RUN;
     loop {
         // SAFETY: the caller passes a valid (possibly null) argument for `req`.
         let r = unsafe { sys::ioctl(fd, req, arg) };
         if r >= 0 {
-            if trace() {
+            if trace() && !quiet {
                 eprintln!("engine: kvm {} -> {r}", request_name(req));
             }
             return Ok(r);
         }
         let e = io::Error::last_os_error();
         if e.kind() != io::ErrorKind::Interrupted {
-            if trace() {
+            if trace() && !quiet {
                 eprintln!("engine: kvm {} -> {e}", request_name(req));
             }
             return Err(e);
         }
-        if trace() {
+        if trace() && !quiet {
             eprintln!("engine: kvm {} -> interrupted, asked again", request_name(req));
         }
     }
