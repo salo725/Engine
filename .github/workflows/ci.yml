@@ -74,7 +74,7 @@ jobs:
           cc -Wall -Wextra -o /tmp/kvm_probe tools/kvm_probe.c
           /tmp/kvm_probe
       - name: Boot the image and wait for the stop text
-        run: scripts/boot_test.sh target/release/engine
+        run: scripts/boot_test.sh target/release/engine "Run /init as init process" 1500
         env:
           ENGINE_KVM_TRACE: "1"
       - name: Serial log and screenshot

@@ -137,6 +137,12 @@ struct KvmIrqLevel {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+struct KvmMpState {
+    mp_state: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct KvmGuestDebug {
     control: u32,
     pad: u32,
@@ -156,6 +162,7 @@ const _: () = {
     assert!(offset_of!(KvmMsrs, entries) == abi::OFF_kvm_msrs_entries);
     assert!(size_of::<KvmUserMemRegion>() == abi::SIZE_kvm_userspace_memory_region);
     assert!(size_of::<KvmIrqLevel>() == abi::SIZE_kvm_irq_level);
+    assert!(size_of::<KvmMpState>() == abi::SIZE_kvm_mp_state);
     assert!(size_of::<KvmGuestDebug>() == abi::SIZE_kvm_guest_debug);
 };
 
@@ -585,9 +592,28 @@ impl Vcpu {
         ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_SET_CPUID2, &mut c).map(|_| ())
     }
 
+    /// Declares the processor runnable again after it halted; without this the
+    /// next run request would return at once instead of running the guest.
+    pub fn set_runnable(&self) -> io::Result<()> {
+        let mut mp = KvmMpState { mp_state: abi::KVM_MP_STATE_RUNNABLE };
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_SET_MP_STATE, &mut mp).map(|_| ())
+    }
+
+    /// Waits until a device or the kernel's own timers end the halt of the
+    /// processor. The kernel blocks the calling thread for that time, so a
+    /// halted guest costs no host processor time. Returns once there is
+    /// something to do again; `Interrupted` means a signal ended the wait.
+    pub fn park(&self) -> io::Result<()> {
+        // SAFETY: the request takes no argument and only ends the halt.
+        let r = unsafe { sys::ioctl(self.fd.as_raw_fd(), abi::KVM_RUN, ptr::null_mut::<u8>()) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.set_runnable()
+    }
+
     /// Writes model specific registers; returns the number written.
-    pub fn set_msrs(&self, msrs: &[(u32, u64)]) -> io::Result<usize> {
-        let n = msrs.len().min(MAX_MSRS);
+    pub fn set_msrs(&self, msrs: &[(u32, u64)]) -> io::Result<usize> {        let n = msrs.len().min(MAX_MSRS);
         let mut m = KvmMsrs { nmsrs: n as u32, ..Default::default() };
         for (e, (index, data)) in m.entries.iter_mut().zip(msrs) {
             *e = KvmMsrEntry { index: *index, reserved: 0, data: *data };

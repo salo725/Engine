@@ -500,6 +500,11 @@ impl RunData for KvmRun {
 enum Flow {
     /// Run the guest again.
     Continue,
+    /// Park the processor in the kernel until a device wakes it, then run
+    /// the guest again. This is what `hlt` asks for: a halted processor
+    /// must not burn host time, and the kernel's sleep also ends on its
+    /// own for the devices that keep time.
+    Park,
     /// Hand a debug exception back to the guest, then run again.
     Reinject,
     /// Stop, because the guest asked for it.
@@ -510,7 +515,8 @@ enum Flow {
     Failed(String),
 }
 
-/// Serves one exit of the virtual processor.
+/// Serves one exit of the virtual processor. `true` when the processor
+/// halted and should be parked in the kernel until a device wakes it.
 fn serve(devices: &Devices, run: &impl RunData, exit: RunExit) -> Flow {
     match exit {
         RunExit::Io(io) => {
@@ -541,7 +547,7 @@ fn serve(devices: &Devices, run: &impl RunData, exit: RunExit) -> Flow {
             }
             Flow::Continue
         }
-        RunExit::Hlt | RunExit::Spurious => Flow::Continue,
+        RunExit::Hlt | RunExit::Spurious => Flow::Park,
         RunExit::Reset => Flow::Request(Request::Reset),
         RunExit::Shutdown => Flow::Broken("the guest triple-faulted"),
         RunExit::Crash => Flow::Broken("the guest reported a crash"),
@@ -756,6 +762,15 @@ impl Machine {
             self.housekeeping();
             match serve(&self.devices, &run, run.exit()) {
                 Flow::Continue => {}
+                Flow::Park => {
+                    // The wake-up signal must not end the parking: it is only
+                    // for the watchdog and later for input.
+                    match vcpu.park() {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) => break Outcome::Failed(format!("the halted processor cannot wait: {err}")),
+                    }
+                }
                 Flow::Reinject => {
                     if let Err(err) = vcpu.inject_debug() {
                         break Outcome::Failed(format!("a debug exception cannot be handed back: {err}"));
@@ -999,8 +1014,8 @@ mod tests {
     fn stopping_exits_report_what_the_guest_did() {
         let (_file, devices, _control) = build("machine-stops.img", no_output());
         let run = FakeRun::reading();
-        assert!(matches!(serve(&devices, &run, RunExit::Hlt), Flow::Continue));
-        assert!(matches!(serve(&devices, &run, RunExit::Spurious), Flow::Continue));
+        assert!(matches!(serve(&devices, &run, RunExit::Hlt), Flow::Park));
+        assert!(matches!(serve(&devices, &run, RunExit::Spurious), Flow::Park));
         assert!(matches!(serve(&devices, &run, RunExit::Debug), Flow::Reinject));
         assert!(matches!(serve(&devices, &run, RunExit::Reset), Flow::Request(Request::Reset)));
         assert!(matches!(serve(&devices, &run, RunExit::Shutdown), Flow::Broken(_)));
