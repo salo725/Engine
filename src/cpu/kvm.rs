@@ -537,8 +537,10 @@ impl Vcpu {
     /// to wake a halted processor); the caller then runs again.
     pub fn run(&self) -> io::Result<KvmRun> {
         // SAFETY: the run page is mapped for the life of the vCPU and KVM
-        // only writes inside it.
-        let r = unsafe { sys::ioctl(self.fd.as_raw_fd(), abi::KVM_RUN, self.run_ptr as *mut c_void) };
+        // only writes inside it. The request itself takes no argument; the
+        // kernel answers EINVAL for any non-zero one, so the exit is always
+        // read from the mapped page afterwards.
+        let r = unsafe { sys::ioctl(self.fd.as_raw_fd(), abi::KVM_RUN, ptr::null_mut::<u8>()) };
         if r < 0 {
             let err = io::Error::last_os_error();
             if err.kind() != io::ErrorKind::Interrupted {
