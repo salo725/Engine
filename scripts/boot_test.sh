@@ -18,8 +18,9 @@ cd "$(dirname "$0")/.."
 
 ENGINE=${1:?usage: scripts/boot_test.sh <engine binary> [stop text] [seconds]}
 # The kernel prints this when it hands control to the first user program; the
-# boot test passes once the guest has got that far.
-UNTIL=${2:-"Run /init as init process"}
+# boot test passes once the guest has got that far. An empty stop text lets the
+# guest run until the time limit instead (a run that explores how far it gets).
+UNTIL=${2-"Run /init as init process"}
 SECONDS_LIMIT=${3:-240}
 NAME=android-x86_64-9.0-r2.iso
 SUM=f7eb8fc56f29ad5432335dc054183acf086c539f3990f0b6e9ff58bd6df4604e
@@ -47,7 +48,11 @@ else
 fi
 rm -f "$DIR/serial.log" "$DIR/screen.png"
 
-echo "boot test: starting the guest; it passes when the serial port says: $UNTIL"
+if [ -n "$UNTIL" ]; then
+  echo "boot test: starting the guest; it passes when the serial port says: $UNTIL"
+else
+  echo "boot test: starting the guest; it runs for $SECONDS_LIMIT seconds"
+fi
 status=0
 # The engine stops itself at the time limit; the outer limit only catches an
 # engine that no longer answers. initcall_debug makes the kernel name every
@@ -56,6 +61,9 @@ status=0
 # than the level), so ignore_loglevel turns every filter off.
 APPEND="initcall_debug ignore_loglevel"
 EXTRA=()
+if [ -n "$UNTIL" ]; then
+  EXTRA+=(--until "$UNTIL")
+fi
 if [ -n "${BOOT_BREAK_AFTER:-}" ]; then
   EXTRA+=(--break-after "$BOOT_BREAK_AFTER")
 fi
@@ -63,7 +71,7 @@ if [ -n "${BOOT_APPEND:-}" ]; then
   APPEND+=" $BOOT_APPEND"
 fi
 timeout --kill-after=30 "$((SECONDS_LIMIT + 120))" "$ENGINE" run "$DIR/$NAME" \
-  --timeout "$SECONDS_LIMIT" --until "$UNTIL" \
+  --timeout "$SECONDS_LIMIT" \
   --append "$APPEND" ${EXTRA[@]+"${EXTRA[@]}"} \
   --serial-log "$DIR/serial.log" --screenshot "$DIR/screen.png" || status=$?
 
@@ -77,7 +85,14 @@ else
 fi
 case $status in
   0) echo "boot test: passed" ;;
-  124) echo "boot test: the guest did not reach the stop text within $SECONDS_LIMIT seconds" >&2 ;;
+  124)
+    if [ -z "$UNTIL" ]; then
+      # Without a stop text the time limit is the expected end of the run.
+      echo "boot test: ran until the time limit"
+      status=0
+    else
+      echo "boot test: the guest did not reach the stop text within $SECONDS_LIMIT seconds" >&2
+    fi ;;
   *) echo "boot test: the run failed" >&2 ;;
 esac
 exit "$status"

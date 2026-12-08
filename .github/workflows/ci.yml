@@ -74,17 +74,19 @@ jobs:
           cc -Wall -Wextra -o /tmp/kvm_probe tools/kvm_probe.c
           /tmp/kvm_probe
       - name: Boot the image and wait for the stop text
-        # The device trace, the queue report at the end of the run and the
-        # kernel's interrupt routing (apic=debug) stay switched on while the
-        # boot is being brought up. The debug break is left out until it
-        # works: the KVM entry failed right after the break was handed over.
+        # An exploratory round: the guest runs for 300 seconds without a stop
+        # text, and the image's own start-up keeps the kernel log switched on
+        # (its init silences it unless a DEBUG option is given; DEBUG=0 does
+        # not open the debug shell that waits for a key). The device trace and
+        # the queue report are printed at the end. The debug break is left
+        # out until it works: the KVM entry failed right after the break was
+        # handed over.
         run: |
           uname -r
-          scripts/boot_test.sh target/release/engine "Run /init as init process" 600
+          scripts/boot_test.sh target/release/engine "" 300
         env:
-          ENGINE_KVM_TRACE: "1"
           ENGINE_DEVICE_TRACE: "1"
-          BOOT_APPEND: "apic=debug"
+          BOOT_APPEND: "DEBUG=0"
       - name: Serial log and screenshot
         if: always()
         uses: actions/upload-artifact@v4
