@@ -6,6 +6,11 @@
 //! the keyboard controller with its PS/2 keyboard and mouse, a serial port,
 //! the real time clock and the ACPI power management registers.
 
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+
+use crate::sys;
+
 pub mod blk;
 pub mod chipset;
 pub mod gpu;
@@ -65,6 +70,35 @@ pub fn write_bytes<F: FnMut(u64, u8)>(port: u64, size: u32, value: u64, mut byte
     for i in 0..size.min(8) {
         byte(port + i as u64, (value >> (8 * i)) as u8);
     }
+}
+
+/// Whether the devices report their steps on the standard error. Set the
+/// environment variable `ENGINE_DEVICE_TRACE` to turn it on.
+pub fn tracing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ENGINE_DEVICE_TRACE").is_some())
+}
+
+/// When the first traced event happened, in nanoseconds; 0 until then.
+static TRACE_START: AtomicI64 = AtomicI64::new(0);
+
+/// Writes one line of the device trace with the time since the first line.
+/// `counter` counts the lines of one kind of event, which stops being
+/// reported once `counter` reaches `limit`: a guest that loops on a device
+/// must not flood the log.
+pub fn report(counter: &AtomicUsize, limit: usize, text: std::fmt::Arguments<'_>) {
+    if !tracing() || counter.fetch_add(1, Ordering::Relaxed) >= limit {
+        return;
+    }
+    let now = sys::now_ns() as i64;
+    // The line that arrives first sets the start; a second line that was
+    // already on its way takes the start the first one set.
+    let start = match TRACE_START.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => now,
+        Err(found) => found,
+    };
+    let seconds = (now - start) as f64 / 1e9;
+    eprintln!("engine: device [{seconds:>9.3}] {text}");
 }
 
 /// What a device can ask the machine to do. The reset ports, the keyboard

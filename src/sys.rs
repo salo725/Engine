@@ -48,6 +48,7 @@ pub const EAGAIN: i32 = 11;
 pub const ENOENT: i32 = 2;
 pub const EEXIST: i32 = 17;
 pub const EINVAL: i32 = 22;
+pub const EBUSY: i32 = 16;
 
 pub const SIG_BLOCK: c_int = 0;
 pub const SIG_UNBLOCK: c_int = 1;

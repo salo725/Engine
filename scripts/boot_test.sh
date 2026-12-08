@@ -6,6 +6,11 @@
 #
 # Usage: scripts/boot_test.sh <engine binary> [stop text] [seconds]
 #
+# A diagnostic round sets two environment variables. BOOT_BREAK_AFTER hands the
+# guest a debug break after that many seconds, and BOOT_APPEND adds options to
+# the kernel command line; a kernel told to dump its trace on an oops
+# (ftrace_dump_on_oops) then prints what it was doing when the break arrived.
+#
 # The image is downloaded once into work/iso (965 MB) and checked against its
 # SHA-256. It is untrusted data: the engine only ever reads it.
 set -euo pipefail
@@ -49,9 +54,17 @@ status=0
 # driver probe it starts; those lines carry the debug severity, which a
 # console log level of 7 still hides (a message needs a severity NUMBER lower
 # than the level), so ignore_loglevel turns every filter off.
+APPEND="initcall_debug ignore_loglevel"
+EXTRA=()
+if [ -n "${BOOT_BREAK_AFTER:-}" ]; then
+  EXTRA+=(--break-after "$BOOT_BREAK_AFTER")
+fi
+if [ -n "${BOOT_APPEND:-}" ]; then
+  APPEND+=" $BOOT_APPEND"
+fi
 timeout --kill-after=30 "$((SECONDS_LIMIT + 120))" "$ENGINE" run "$DIR/$NAME" \
   --timeout "$SECONDS_LIMIT" --until "$UNTIL" \
-  --append "initcall_debug ignore_loglevel" \
+  --append "$APPEND" ${EXTRA[@]+"${EXTRA[@]}"} \
   --serial-log "$DIR/serial.log" --screenshot "$DIR/screen.png" || status=$?
 
 echo "boot test: the engine exited with status $status; the serial port said:"

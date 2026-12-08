@@ -11,6 +11,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 use crate::bus::GuestMemory;
@@ -336,13 +337,28 @@ impl VirtioDevice for VirtioBlk {
 
     fn handle_request(&self, mem: &GuestMemory, _queue: u16, chain: &DescChain) -> u32 {
         // A request is the header, the data and the status byte, in this order.
-        let Some((status, body)) = chain.descs.split_last() else { return 0 };
-        let Some((head, data)) = body.split_first() else { return 0 };
+        let Some((status, body)) = chain.descs.split_last() else {
+            Self::traced(format_args!("virtio-blk: a request with no descriptors is dropped"));
+            return 0;
+        };
+        let Some((head, data)) = body.split_first() else {
+            Self::traced(format_args!("virtio-blk: a request with one descriptor is dropped"));
+            return 0;
+        };
         if !status.is_write() || status.len == 0 || head.is_write() || head.len != HEADER_LEN {
+            Self::traced(format_args!(
+                "virtio-blk: a request whose header or status descriptor is malformed is dropped ({} descriptor(s), header {} byte(s) {}, status {} byte(s) {})",
+                chain.descs.len(),
+                head.len,
+                if head.is_write() { "writable" } else { "readable" },
+                status.len,
+                if status.is_write() { "writable" } else { "readable" }
+            ));
             return 0;
         }
         let mut hdr = [0u8; HEADER_LEN as usize];
         if mem.read(head.addr, &mut hdr) != hdr.len() {
+            Self::traced(format_args!("virtio-blk: the header of a request lies outside RAM"));
             return 0;
         }
 
@@ -363,8 +379,37 @@ impl VirtioDevice for VirtioBlk {
             (STATUS_OK, TYPE_GET_ID) => ID_LEN.min(total),
             _ => 0,
         };
-        mem.write(status.addr, &[result]);
+        let written = mem.write(status.addr, &[result]);
+        Self::traced(format_args!(
+            "virtio-blk: request {} (type {kind}) at sector {sector}: {} byte(s) in {} descriptor(s), status byte {result} ({}), {written} byte(s) of it written, {moved} byte(s) of data",
+            match kind {
+                TYPE_IN => "read",
+                TYPE_OUT => "write",
+                TYPE_FLUSH => "flush",
+                TYPE_GET_ID => "identify",
+                _ => "unsupported",
+            },
+            total,
+            data.len(),
+            match result {
+                STATUS_OK => "ok",
+                STATUS_IOERR => "I/O error",
+                _ => "unsupported",
+            }
+        ));
         moved + 1
+    }
+}
+
+/// Requests reported to the device trace so far.
+static REQUEST_TRACE: AtomicUsize = AtomicUsize::new(0);
+/// How many requests the device trace holds.
+const TRACE_REQUESTS: usize = 60;
+
+impl VirtioBlk {
+    /// One line of the device trace.
+    fn traced(text: std::fmt::Arguments<'_>) {
+        crate::devices::report(&REQUEST_TRACE, TRACE_REQUESTS, text);
     }
 }
 

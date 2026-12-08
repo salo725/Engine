@@ -508,3 +508,85 @@ fn linux_probe_sequence() {
     mmio_write(&bus, 0x3004, 0, 2);
     assert_eq!(mmio(&bus, 0x3004, 2), 0, "notifications read as zero");
 }
+
+#[test]
+fn queue_report_names_what_waits() {
+    let mem = test_mem();
+    let irq = Arc::new(CountIrq(Mutex::new(Vec::new())));
+    let echo = Arc::new(Echo { requests: AtomicU32::new(0) });
+    let mut bus = PciBus::new();
+    let pci = Arc::new(VirtioPci::new(echo.clone(), mem.clone(), irq.clone(), 10));
+    bus.attach(1, pci.clone(), 0xc000_0000);
+
+    // Nothing is set up yet.
+    assert_eq!(
+        pci.queue_report(),
+        vec![
+            "virtio-gpu: status 0x00, driver features 0x0000000000000000, interrupt status 0x00, the INTx line on GSI 10 is released, INTx is enabled",
+            "virtio-gpu: queue 0 is not started",
+        ]
+    );
+
+    // All features are negotiated and the queue started, as the driver does it.
+    const BASE: u8 = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+    let accepted = 1 << 60 | 1 | F_VERSION_1 | F_RING_INDIRECT_DESC | F_RING_EVENT_IDX;
+    mmio_write(&bus, 0x14, u64::from(BASE), 1);
+    mmio_write(&bus, 0x08, 0, 4);
+    mmio_write(&bus, 0x0c, (accepted & 0xffff_ffff) as u64, 4);
+    mmio_write(&bus, 0x08, 1, 4);
+    mmio_write(&bus, 0x0c, ((accepted >> 32) & 0xffff_ffff) as u64, 4);
+    mmio_write(&bus, 0x14, u64::from(BASE | STATUS_FEATURES_OK), 1);
+    let ring = Ring::new(mem.clone(), 8);
+    setup_queue(&bus, &ring);
+    mmio_write(&bus, 0x18, 8, 2);
+    mmio_write(&bus, 0x1c, 1, 2);
+    mmio_write(&bus, 0x14, u64::from(BASE | STATUS_FEATURES_OK | STATUS_DRIVER_OK), 1);
+
+    // The driver offers a request; the device has not been told.
+    ring.desc(0, 0x4_0000, 16, DESC_F_NEXT, 1);
+    ring.desc(1, 0x4_1000, 32, DESC_F_WRITE, 0);
+    ring.avail(0);
+    let report = pci.queue_report();
+    assert!(report[0].starts_with("virtio-gpu: status 0x0f, driver features 0x1000000130000001, "), "{}", report[0]);
+    assert!(report[0].ends_with("interrupt status 0x00, the INTx line on GSI 10 is released, INTx is enabled"), "{}", report[0]);
+    assert_eq!(
+        report[1],
+        "virtio-gpu: queue 0 has 8 entries at desc 0x10000, avail 0x20000, used 0x30000; the driver offers up to 1, the device has taken 0 and completed 0, and the used ring in RAM says 0; the last interrupt was raised at 0; the available ring's flags are 0x0000, the driver asks to be interrupted at used index 0 and the device asks to be notified at available index 0"
+    );
+    assert_eq!(
+        report[2..],
+        vec![
+            "virtio-gpu: waiting in slot 0: head 0, at 0x40000, 16 bytes, flags 0x1 (continues), next 1",
+            "virtio-gpu:   descriptor 1: at 0x41000, 32 bytes, flags 0x2 (the device writes), next 0",
+        ]
+    );
+
+    // The notification takes the request: nothing waits, and the interrupt
+    // for the completion is pending.
+    mmio_write(&bus, 0x3000, 0, 2);
+    let report = pci.queue_report();
+    assert!(report[0].ends_with("interrupt status 0x01, the INTx line on GSI 10 is asserted, INTx is enabled"), "{}", report[0]);
+    assert!(report[1].contains("the driver offers up to 1, the device has taken 1 and completed 1, and the used ring in RAM says 1; the last interrupt was raised at 1;"), "{}", report[1]);
+    assert_eq!(report.len(), 2);
+
+    // An indirect request that waits shows the entries of its table.
+    let table = 0x5_0000;
+    ring.desc(2, table, 2 * 16, DESC_F_INDIRECT, 0);
+    mem.write_u64(table, 0x4_0000);
+    mem.write_u32(table + 8, 16);
+    mem.write_u8(table + 12, DESC_F_NEXT);
+    mem.write_u16(table + 13, 1);
+    mem.write_u64(table + 16, 0x4_2000);
+    mem.write_u32(table + 24, 32);
+    mem.write_u8(table + 28, DESC_F_WRITE);
+    mem.write_u16(table + 36, 0);
+    ring.avail(2);
+    assert_eq!(
+        pci.queue_report()[2..],
+        vec![
+            "virtio-gpu: waiting in slot 1: head 2, at 0x50000, 32 bytes, flags 0x4 (indirect), next 0",
+            "virtio-gpu:   indirect entry 0: at 0x40000, 16 bytes, flags 0x1 (continues), next 1",
+            "virtio-gpu:   indirect entry 1: at 0x42000, 32 bytes, flags 0x2 (the device writes), next 0",
+        ]
+    );
+}

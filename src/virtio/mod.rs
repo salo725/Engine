@@ -15,7 +15,7 @@
 //! done.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::bus::{GuestMemory, IrqChip};
@@ -327,6 +327,24 @@ impl QueueState {
         mem.read_u16(self.avail)
     }
 
+    /// The index up to which the driver has offered requests, as the
+    /// available ring in guest RAM shows it.
+    pub fn offered(&self, mem: &GuestMemory) -> u16 {
+        mem.read_u16(self.avail + 2)
+    }
+
+    /// The index up to which the device's completions are visible to the
+    /// driver, as the used ring in guest RAM shows it.
+    pub fn completed(&self, mem: &GuestMemory) -> u16 {
+        mem.read_u16(self.used + 2)
+    }
+
+    /// The index at which the device asks to be notified, when the event
+    /// index feature is in use.
+    pub fn avail_event(&self, mem: &GuestMemory) -> u16 {
+        mem.read_u16(self.used + 4 + u64::from(self.size) * 8)
+    }
+
     /// The index the driver asks to be interrupted at, when the event index
     /// feature is in use.
     fn used_event(&self, mem: &GuestMemory) -> u16 {
@@ -383,12 +401,20 @@ pub struct VirtioPci {
     isr: Mutex<IsrState>,
     intx_disabled: AtomicBool,
     config_len: u32,
+    /// Lines of the device trace written so far, for the events and for the
+    /// single register accesses.
+    trace: AtomicUsize,
+    register_trace: AtomicUsize,
 }
 
 thread_local! {
     static SCRATCH: RefCell<DescChain> = RefCell::new(DescChain { id: 0, descs: Vec::new() });
     static IN_NOTIFY: Cell<bool> = const { Cell::new(false) };
 }
+
+/// How many lines of each kind the device trace holds.
+const TRACE_EVENTS: usize = 150;
+const TRACE_REGISTERS: usize = 160;
 
 /// Marks the thread as processing a notification until dropped.
 struct NotifyGuard;
@@ -447,7 +473,28 @@ impl VirtioPci {
             isr: Mutex::new(IsrState::default()),
             intx_disabled: AtomicBool::new(false),
             config_len,
+            trace: AtomicUsize::new(0),
+            register_trace: AtomicUsize::new(0),
         }
+    }
+
+    /// Name of the device in the device trace.
+    fn label(&self) -> &'static str {
+        match self.dev.device_id() {
+            DEVICE_ID_BLOCK => "virtio-blk",
+            DEVICE_ID_GPU => "virtio-gpu",
+            _ => "virtio",
+        }
+    }
+
+    /// One line of the device trace.
+    fn traced(&self, text: std::fmt::Arguments<'_>) {
+        crate::devices::report(&self.trace, TRACE_EVENTS, text);
+    }
+
+    /// One register access of the device trace.
+    fn traced_register(&self, text: std::fmt::Arguments<'_>) {
+        crate::devices::report(&self.register_trace, TRACE_REGISTERS, text);
     }
 
     /// PCI device id of the modern-only device: 0x1040 plus the virtio id.
@@ -497,16 +544,135 @@ impl VirtioPci {
     /// one, if the driver asked for it, and remembers up to where it was raised.
     fn signal(&self, q: &mut QueueState, event_idx: bool) {
         q.flush(&self.mem);
-        if q.needs_interrupt(&self.mem, event_idx) {
+        let wanted = q.needs_interrupt(&self.mem, event_idx);
+        if crate::devices::tracing() {
+            // The decision, with the values it was made from read back from
+            // guest RAM.
+            let idx_in_ram = self.mem.read_u16(q.used + 2);
+            let asked = if event_idx {
+                format!("the driver wants the next one at {} (last signalled {})", q.used_event(&self.mem), q.signalled_used)
+            } else {
+                format!("the available ring's flags are {:#06x} (last signalled {})", q.avail_flags(&self.mem), q.signalled_used)
+            };
+            self.traced(format_args!(
+                "{}: completions up to {}; {asked}; the used ring in RAM says {}; interrupt {}",
+                self.label(),
+                q.used_idx,
+                idx_in_ram,
+                if wanted { "raised" } else { "not wanted" }
+            ));
+        }
+        if wanted {
             q.signalled_used = q.used_idx;
             self.set_isr(ISR_QUEUE_INTERRUPT);
         }
+    }
+
+    /// Describes the queues as they stand: what the device remembers next to
+    /// what the driver's rings say in guest RAM, with the requests that wait.
+    /// At the end of a run this tells where a request stopped. An available
+    /// ring ahead of the device's position holds requests that were offered
+    /// without a notification reaching the device; a used ring behind the
+    /// device's position holds completions the driver cannot see; a request
+    /// the device took without completing it lies between the two.
+    pub fn queue_report(&self) -> Vec<String> {
+        let st = self.common.lock().unwrap();
+        let isr = self.isr.lock().unwrap();
+        let indirect = st.guest_features & F_RING_INDIRECT_DESC != 0;
+        let label = self.label();
+        let mut lines = vec![format!(
+            "{label}: status {:#04x}, driver features {:#018x}, interrupt status {:#04x}, the INTx line on GSI {} is {}, INTx is {}",
+            st.status,
+            st.guest_features,
+            isr.bits,
+            self.gsi,
+            if isr.asserted { "asserted" } else { "released" },
+            if self.intx_disabled.load(Ordering::Acquire) { "disabled by the driver" } else { "enabled" }
+        )];
+        for (n, q) in st.queues.iter().enumerate() {
+            lines.extend(self.describe_queue(label, n, q, indirect));
+        }
+        lines
+    }
+
+    /// One queue of the report, with up to four of the requests offered but
+    /// not taken.
+    fn describe_queue(&self, label: &str, n: usize, q: &QueueState, indirect: bool) -> Vec<String> {
+        let mem = &self.mem;
+        if !q.ready {
+            return vec![format!("{label}: queue {n} is not started")];
+        }
+        let offered = q.offered(mem);
+        let mut lines = vec![format!(
+            "{label}: queue {n} has {} entries at desc {:#x}, avail {:#x}, used {:#x}; the driver offers up to {offered}, the device has taken {} and completed {}, and the used ring in RAM says {}; the last interrupt was raised at {}; the available ring's flags are {:#06x}, the driver asks to be interrupted at used index {} and the device asks to be notified at available index {}",
+            q.size,
+            q.desc,
+            q.avail,
+            q.used,
+            q.last_avail_idx,
+            q.used_idx,
+            q.completed(mem),
+            q.signalled_used,
+            q.avail_flags(mem),
+            q.used_event(mem),
+            q.avail_event(mem)
+        )];
+        let waiting = offered.wrapping_sub(q.last_avail_idx);
+        for k in 0..waiting.min(4) {
+            let slot = q.last_avail_idx.wrapping_add(k) % q.size;
+            let head = mem.read_u16(q.avail + 4 + u64::from(slot) * 2);
+            lines.extend(self.describe_chain(label, q, indirect, slot, head));
+        }
+        lines
+    }
+
+    /// The descriptors of the request published in the available ring's
+    /// `slot`, whose head descriptor is `head`.
+    fn describe_chain(&self, label: &str, q: &QueueState, indirect: bool, slot: u16, head: u16) -> Vec<String> {
+        let mem = &self.mem;
+        let Some(first) = q.desc_at(mem, head) else {
+            return vec![format!("{label}: waiting in slot {slot}: head {head}, which is not a descriptor of the queue")];
+        };
+        let mut lines = vec![format!("{label}: waiting in slot {slot}: head {head}, {}", show_desc(first))];
+        // The head descriptor either names an indirect table or starts a
+        // chain in the descriptor table; the entries of both are listed.
+        let mut entries = Vec::new();
+        if first.flags & DESC_F_INDIRECT != 0 {
+            if indirect {
+                let count = (first.len / 16).min(8);
+                for i in 0..count {
+                    let d = QueueState::read_desc(mem, first.addr + u64::from(i) * 16);
+                    entries.push(format!("{label}:   indirect entry {i}: {}", show_desc(d)));
+                }
+            } else {
+                entries.push(format!("{label}:   an indirect table, which was not negotiated"));
+            }
+        } else if first.flags & DESC_F_NEXT != 0 {
+            let mut i = first.next;
+            for _ in 0..8 {
+                let Some(d) = q.desc_at(mem, i) else { break };
+                entries.push(format!("{label}:   descriptor {i}: {}", show_desc(d)));
+                if d.flags & DESC_F_NEXT == 0 {
+                    break;
+                }
+                i = d.next;
+            }
+        }
+        lines.extend(entries);
+        lines
     }
 
     fn set_isr(&self, bits: u8) {
         let mut g = self.isr.lock().unwrap();
         g.bits |= bits;
         self.drive_intx(&mut g);
+        self.traced(format_args!(
+            "{}: interrupt status {:#04x}; the INTx line on GSI {} is now {}",
+            self.label(),
+            g.bits,
+            self.gsi,
+            if g.asserted { "asserted" } else { "released" }
+        ));
     }
 
     /// Makes the INTx# line follow the interrupt status byte.
@@ -524,6 +690,12 @@ impl VirtioPci {
         let v = g.bits;
         g.bits = 0;
         self.drive_intx(&mut g);
+        self.traced(format_args!(
+            "{}: the driver read the interrupt status ({v:#04x}); the INTx line on GSI {} is now {}",
+            self.label(),
+            self.gsi,
+            if g.asserted { "asserted" } else { "released" }
+        ));
         u64::from(v)
     }
 
@@ -648,6 +820,7 @@ impl VirtioPci {
 
     fn set_status(&self, st: &mut CommonState, val: u8) {
         if val == 0 {
+            self.traced(format_args!("{}: the driver resets the device", self.label()));
             st.device_feature_select = 0;
             st.guest_feature_select = 0;
             st.guest_features = 0;
@@ -676,6 +849,12 @@ impl VirtioPci {
             }
         }
         st.status = status | (old & STATUS_DEVICE_NEEDS_RESET);
+        self.traced(format_args!(
+            "{}: status {old:#04x} -> {:#04x}, driver features {:#018x}",
+            self.label(),
+            st.status,
+            st.guest_features
+        ));
         self.dev.status_changed(st.status);
     }
 
@@ -690,6 +869,16 @@ impl VirtioPci {
             && mem.is_ram(q.desc, n * 16)
             && mem.is_ram(q.avail, 4 + 2 * n + 2)
             && mem.is_ram(q.used, 4 + 8 * n + 2);
+        self.traced(format_args!(
+            "{}: queue {} starts with {} entries at desc {:#x}, avail {:#x}, used {:#x}: {}",
+            self.label(),
+            st.queue_select,
+            q.size,
+            q.desc,
+            q.avail,
+            q.used,
+            if q.ready { "ready" } else { "the rings are not in RAM, so it stays off" }
+        ));
     }
 
     /// Handles the driver's notification for queue `q`: every pending request
@@ -700,11 +889,15 @@ impl VirtioPci {
         let indirect = st.guest_features & F_RING_INDIRECT_DESC != 0;
         let Some(q) = st.queues.get_mut(usize::from(queue)) else { return };
         if !q.ready {
+            self.traced(format_args!("{}: notification for queue {queue}, which is not started; ignored", self.label()));
             return;
         }
         let _guard = NotifyGuard;
         IN_NOTIFY.with(|f| f.set(true));
         let mem = self.mem.clone();
+        let offered = mem.read_u16(q.avail + 2);
+        let before = q.last_avail_idx;
+        let mut handled = 0u32;
         SCRATCH.with(|scratch| {
             let mut chain = scratch.borrow_mut();
             loop {
@@ -714,8 +907,13 @@ impl VirtioPci {
                 }
                 let len = self.dev.handle_request(&mem, queue, &chain);
                 q.push_used(&mem, chain.id, len);
+                handled += 1;
             }
         });
+        self.traced(format_args!(
+            "{}: notification for queue {queue}: the driver offers up to {offered}, the device had taken {before}; {handled} request(s) handled",
+            self.label()
+        ));
         self.signal(q, event_idx);
     }
 }
@@ -727,6 +925,28 @@ fn lane_mask(size: u32) -> u64 {
     } else {
         (1u64 << (8 * size)) - 1
     }
+}
+
+/// One descriptor in words, for the queue report.
+fn show_desc(d: Desc) -> String {
+    let mut flags = Vec::new();
+    if d.flags & DESC_F_WRITE != 0 {
+        flags.push("the device writes");
+    }
+    if d.flags & DESC_F_NEXT != 0 {
+        flags.push("continues");
+    }
+    if d.flags & DESC_F_INDIRECT != 0 {
+        flags.push("indirect");
+    }
+    let text = if flags.is_empty() { "none".to_owned() } else { flags.join(", ") };
+    format!(
+        "at {:#x}, {} bytes, flags {:#x} ({text}), next {}",
+        d.addr,
+        d.len,
+        d.flags,
+        d.next
+    )
 }
 
 impl PciDevice for VirtioPci {
@@ -764,15 +984,18 @@ impl PciDevice for VirtioPci {
     }
 
     fn bar_read(&self, _bar: u8, off: u64, size: u32) -> u64 {
-        match off {
+        let value = match off {
             OFF_COMMON..OFF_ISR => self.common_read(off as u32, size),
             OFF_ISR => self.read_isr(),
             OFF_DEVICE..OFF_NOTIFY => self.dev.read_config((off - OFF_DEVICE) as u32, size),
             _ => 0,
-        }
+        };
+        self.traced_register(format_args!("{}: read {size} byte(s) at {off:#06x} -> {value:#x}", self.label()));
+        value
     }
 
     fn bar_write(&self, _bar: u8, off: u64, val: u64, size: u32) {
+        self.traced_register(format_args!("{}: write {size} byte(s) at {off:#06x} <- {val:#x}", self.label()));
         match off {
             OFF_COMMON..OFF_ISR => self.common_write(off as u32, val, size),
             OFF_DEVICE..OFF_NOTIFY => {
@@ -791,6 +1014,14 @@ impl PciDevice for VirtioPci {
         self.intx_disabled.store(disabled, Ordering::Release);
         let mut g = self.isr.lock().unwrap();
         self.drive_intx(&mut g);
+        self.traced(format_args!(
+            "{}: the PCI command register is {:#06x}; INTx is {}; the INTx line on GSI {} is now {}",
+            self.label(),
+            info.command,
+            if disabled { "disabled by the driver" } else { "enabled" },
+            self.gsi,
+            if g.asserted { "asserted" } else { "released" }
+        ));
     }
 }
 

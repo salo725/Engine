@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::ptr;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock};
 
 use crate::bus::{IrqChip, IrqLines};
@@ -149,6 +150,19 @@ struct KvmGuestDebug {
     arch: [u64; 8],
 }
 
+/// The request that reads one of the kernel's interrupt controllers: the
+/// number of the controller and a buffer for its state.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KvmIrqChipState {
+    chip_id: u32,
+    pad: u32,
+    chip: [u8; SIZE_IRQCHIP_STATE],
+}
+
+/// Size of the state buffer of `KVM_GET_IRQCHIP`; the I/O APIC uses 216 of it.
+const SIZE_IRQCHIP_STATE: usize = 512;
+
 /// Layout checks: fail to compile if the structures drift from the header.
 const _: () = {
     use core::mem::{offset_of, size_of};
@@ -164,6 +178,7 @@ const _: () = {
     assert!(size_of::<KvmIrqLevel>() == abi::SIZE_kvm_irq_level);
     assert!(size_of::<KvmMpState>() == abi::SIZE_kvm_mp_state);
     assert!(size_of::<KvmGuestDebug>() == abi::SIZE_kvm_guest_debug);
+    assert!(size_of::<KvmIrqChipState>() == abi::SIZE_kvm_irqchip);
 };
 
 // ---- Views into the shared `kvm_run` page ----------------------------------
@@ -488,6 +503,22 @@ impl Vm {
         Ok(Vcpu { fd: file, id, run_ptr: ptr as *mut u8, map_len: self.run_map_size })
     }
 
+    /// Reads the redirection table of the kernel's I/O APIC: one entry per
+    /// input line (24), and a bit mask of the lines that are asserted now.
+    pub fn ioapic(&self) -> io::Result<([u64; 24], u32)> {
+        let mut chip = KvmIrqChipState { chip_id: abi::KVM_IRQCHIP_IOAPIC, pad: 0, chip: [0; SIZE_IRQCHIP_STATE] };
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_GET_IRQCHIP, &mut chip)?;
+        // The state of the I/O APIC: base address, register selector, id, the
+        // asserted lines, a spare word, then the entries.
+        let word = |off: usize| u64::from_le_bytes(chip.chip[off..off + 8].try_into().unwrap());
+        let mut entries = [0u64; 24];
+        for (i, entry) in entries.iter_mut().enumerate() {
+            *entry = word(24 + 8 * i);
+        }
+        let asserted = u32::from_le_bytes(chip.chip[16..20].try_into().unwrap());
+        Ok((entries, asserted))
+    }
+
     /// Drives one input line of the in-kernel interrupt controller.
     pub fn irq_line(&self, gsi: u32, level: bool) -> io::Result<()> {
         let mut lv = KvmIrqLevel { irq: gsi, level: level as u32 };
@@ -507,11 +538,23 @@ impl KvmIrqChip {
     }
 }
 
+/// Lines of the interrupt trace written so far.
+static IRQ_TRACE: AtomicUsize = AtomicUsize::new(0);
+/// How many interrupt line changes the device trace holds.
+const TRACE_IRQ_LINES: usize = 2000;
+
 impl IrqChip for KvmIrqChip {
     fn set_irq(&self, gsi: u32, level: bool) {
         // Only changed lines cost an ioctl.
-        if self.lines.set_level(gsi as usize, level) && self.vm.irq_line(gsi, level).is_err() {
-            eprintln!("engine: KVM_IRQ_LINE failed");
+        if self.lines.set_level(gsi as usize, level) {
+            crate::devices::report(
+                &IRQ_TRACE,
+                TRACE_IRQ_LINES,
+                format_args!("interrupt line GSI {gsi} {}", if level { "asserted" } else { "released" }),
+            );
+            if self.vm.irq_line(gsi, level).is_err() {
+                eprintln!("engine: KVM_IRQ_LINE failed");
+            }
         }
     }
 }
@@ -602,21 +645,49 @@ impl Vcpu {
         ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_SET_MP_STATE, &mut mp).map(|_| ())
     }
 
+    /// Where the kernel keeps the processor now: "runnable" or "halted", or
+    /// one of the states of a processor being started.
+    pub fn mp_state(&self) -> io::Result<&'static str> {
+        let mut mp = KvmMpState::default();
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_GET_MP_STATE, &mut mp)?;
+        Ok(match mp.mp_state {
+            abi::KVM_MP_STATE_RUNNABLE => "runnable",
+            abi::KVM_MP_STATE_UNINITIALIZED => "not started",
+            abi::KVM_MP_STATE_INIT_RECEIVED => "waiting for a start-up signal",
+            abi::KVM_MP_STATE_HALTED => "halted",
+            _ => "in an unknown state",
+        })
+    }
+
+    /// Reads the registers of the kernel's local APIC. They are indexed by
+    /// the offset the processor uses for them: `0x80` is the task priority,
+    /// `0xf0` the spurious interrupt vector, `0x100` upwards the in-service
+    /// registers, `0x200` upwards the request registers.
+    pub fn lapic(&self) -> io::Result<[u8; abi::SIZE_kvm_lapic_state]> {
+        let mut regs = [0u8; abi::SIZE_kvm_lapic_state];
+        ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_GET_LAPIC, &mut regs)?;
+        Ok(regs)
+    }
+
     /// Waits until a device or the kernel's own timers end the halt of the
     /// processor. The kernel blocks the calling thread for that time, so a
-    /// halted guest costs no host processor time. Returns once there is
-    /// something to do again; `Interrupted` means a signal ended the wait.
-    pub fn park(&self) -> io::Result<()> {
+    /// halted guest costs no host processor time. The run that waited is
+    /// returned so that its exit is served like any other: the kernel does
+    /// not report an exit a second time, so one that nobody serves is lost.
+    /// `Interrupted` means a signal ended the wait.
+    pub fn park(&self) -> io::Result<KvmRun> {
         // SAFETY: the request takes no argument and only ends the halt.
         let r = unsafe { sys::ioctl(self.fd.as_raw_fd(), abi::KVM_RUN, ptr::null_mut::<u8>()) };
         if r < 0 {
             return Err(io::Error::last_os_error());
         }
-        self.set_runnable()
+        self.set_runnable()?;
+        Ok(KvmRun { base: self.run_ptr })
     }
 
     /// Writes model specific registers; returns the number written.
-    pub fn set_msrs(&self, msrs: &[(u32, u64)]) -> io::Result<usize> {        let n = msrs.len().min(MAX_MSRS);
+    pub fn set_msrs(&self, msrs: &[(u32, u64)]) -> io::Result<usize> {
+        let n = msrs.len().min(MAX_MSRS);
         let mut m = KvmMsrs { nmsrs: n as u32, ..Default::default() };
         for (e, (index, data)) in m.entries.iter_mut().zip(msrs) {
             *e = KvmMsrEntry { index: *index, reserved: 0, data: *data };
@@ -630,7 +701,11 @@ impl Vcpu {
         ioctl(self.fd.as_raw_fd(), abi::KVM_SET_TSC_KHZ, khz as usize as *mut c_void).map(|_| ())
     }
 
-    /// Hands a debug exception back to the guest after it was reported.
+    /// Hands a debug break (`#BP`) to the guest: the kernel injects it at the
+    /// next entry of the processor, wherever it is. It gives a reported debug
+    /// exception back to the guest, and it makes a guest report its state when
+    /// the run asks for it. Fails with `EBUSY` while another exception is on
+    /// its way to the guest.
     pub fn inject_debug(&self) -> io::Result<()> {
         let mut d = KvmGuestDebug { control: abi::KVM_GUESTDBG_INJECT_BP, ..Default::default() };
         ioctl_ptr(self.fd.as_raw_fd(), abi::KVM_SET_GUEST_DEBUG, &mut d).map(|_| ())

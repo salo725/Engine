@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,11 +53,15 @@ pub const BLOCK_SLOT: u8 = 1;
 /// PCI device number of the graphics adapter.
 pub const GPU_SLOT: u8 = 2;
 
-/// How long a run may last.
+/// How long a run may last, and what interrupts it once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
     /// The virtual processor stops after this much time.
     pub timeout: Option<Duration>,
+    /// After this much time a debug break is handed to the guest once, to the
+    /// processor wherever it happens to be. A kernel asked to dump its trace
+    /// on an oops (`ftrace_dump_on_oops`) then prints what it was doing.
+    pub break_after: Option<Duration>,
 }
 
 /// What the machine is made of.
@@ -252,6 +256,8 @@ pub struct Devices {
     pub pm: Arc<AcpiPm>,
     pub kbc: Arc<Ps2Controller>,
     pub ports: Arc<SystemPorts>,
+    /// The transport of the disk, whose queues a traced run reports at its end.
+    pub block: Arc<VirtioPci>,
     unmapped: Unmapped,
 }
 
@@ -280,7 +286,7 @@ impl Devices {
             intx_gsi(BLOCK_SLOT, 1).unwrap_or(0),
         ));
         let block_size = block.bar_sizes()[0] as u64;
-        pci.attach(BLOCK_SLOT, block, MMIO_BASE);
+        pci.attach(BLOCK_SLOT, block.clone(), MMIO_BASE);
         let gpu = Arc::new(VirtioPci::new(
             Arc::new(VirtioGpu::new(display)),
             mem,
@@ -302,7 +308,7 @@ impl Devices {
         // 0xcf8 to 0xcfb latch the address and 0xcfc to 0xcff carry the data;
         // the reset register at 0xcf9 is served by the same target below.
         io.map(PCI_CONFIG_ADDRESS as u64, 8, Target::PciConfig);
-        Devices { io, pci, serial, rtc, pm, kbc, ports, unmapped: Unmapped::default() }
+        Devices { io, pci, serial, rtc, pm, kbc, ports, block, unmapped: Unmapped::default() }
     }
 
     /// Reads `size` bytes at `port` as an `in` instruction does. A port no
@@ -574,41 +580,71 @@ fn exception_name(vector: u8) -> &'static str {
     }
 }
 
-/// Ends a run when its time is up. The watchdog thread marks the run as
-/// expired and takes the processor out of a halted `KVM_RUN` with a signal.
+/// Ends a run when its time is up, or asks for a debug break when its time
+/// has come. The watchdog thread marks the run as expired or the break as
+/// due and takes the processor out of a halted `KVM_RUN` with a signal.
 struct Watchdog {
     done: Arc<AtomicBool>,
     expired: Arc<AtomicBool>,
+    /// Set when the time of the debug break came; the run loop hands it over.
+    break_due: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Watchdog {
-    fn start(timeout: Option<Duration>) -> Watchdog {
+    fn start(timeout: Option<Duration>, break_after: Option<Duration>) -> Watchdog {
         let done = Arc::new(AtomicBool::new(false));
         let expired = Arc::new(AtomicBool::new(false));
-        let thread = timeout.map(|limit| {
+        let break_due = Arc::new(AtomicBool::new(false));
+        let thread = if timeout.is_none() && break_after.is_none() {
+            None
+        } else {
             let done = Arc::clone(&done);
             let expired = Arc::clone(&expired);
+            let break_due = Arc::clone(&break_due);
             // The signal goes to the thread that runs the guest: this one.
             let processor = sys::thread_id();
-            thread::spawn(move || {
-                let deadline = Instant::now() + limit;
+            Some(thread::spawn(move || {
+                let start = Instant::now();
+                let expire = timeout.map(|limit| start + limit);
+                // The time of the break; gone once it has come.
+                let mut brk = break_after.map(|limit| start + limit);
                 while !done.load(Ordering::Acquire) {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
+                    let now = Instant::now();
+                    if brk.is_some_and(|at| at <= now) {
+                        brk = None;
+                        break_due.store(true, Ordering::Release);
+                        sys::thread_signal(processor, sys::WAKE_SIGNAL);
+                    }
+                    if expire.is_some_and(|at| at <= now) {
                         expired.store(true, Ordering::Release);
                         sys::thread_signal(processor, sys::WAKE_SIGNAL);
                         break;
                     }
+                    // Sleep until the nearest time still ahead, in steps that
+                    // notice the end of the run.
+                    let ahead = [brk, expire].into_iter().flatten().filter(|at| *at > now).min();
+                    let left = ahead.map_or(Duration::from_millis(50), |at| at.saturating_duration_since(now));
                     sys::sleep_ns(left.min(Duration::from_millis(50)).as_nanos() as u64);
                 }
-            })
-        });
-        Watchdog { done, expired, thread }
+            }))
+        };
+        Watchdog { done, expired, break_due, thread }
     }
 
     fn expired(&self) -> bool {
         self.expired.load(Ordering::Acquire)
+    }
+
+    /// Whether the time of the debug break has come and it was not handed
+    /// over yet.
+    fn break_due(&self) -> bool {
+        self.break_due.load(Ordering::Acquire)
+    }
+
+    /// Notes that the break was handed over, so it is not asked for again.
+    fn break_taken(&self) {
+        self.break_due.store(false, Ordering::Release);
     }
 }
 
@@ -730,8 +766,95 @@ impl Machine {
             return Outcome::Failed("no kernel was loaded".into());
         };
         let outcome = self.run_on(&vcpu, limits);
+        if crate::devices::tracing() {
+            self.trace_interrupt_state(&vcpu);
+        }
         self.vcpu = Some(vcpu);
         outcome
+    }
+
+    /// Ends the device trace with the state of the guest's interrupt
+    /// controllers and of the disk's queues: the redirection table of the
+    /// I/O APIC, the registers of the local APIC, where the processor is, and
+    /// what the driver's rings in guest RAM hold next to what the disk has
+    /// taken and completed. A guest that waits for an interrupt it never
+    /// receives shows there which line lost it, and whether the request
+    /// reached the device at all.
+    fn trace_interrupt_state(&self, vcpu: &Vcpu) {
+        let lines = AtomicUsize::new(0);
+        let say = |text: std::fmt::Arguments<'_>| crate::devices::report(&lines, 64, text);
+
+        let queues = AtomicUsize::new(0);
+        for line in self.devices.block.queue_report() {
+            crate::devices::report(&queues, 48, format_args!("{line}"));
+        }
+
+        match self.vm.ioapic() {
+            Ok((entries, asserted)) => {
+                say(format_args!("I/O APIC: lines asserted {asserted:#010x}"));
+                for (gsi, &entry) in entries.iter().enumerate() {
+                    if entry == 0 {
+                        continue;
+                    }
+                    let delivery = match (entry >> 8) & 7 {
+                        0 => "fixed",
+                        1 => "lowest priority",
+                        2 => "SMI",
+                        4 => "NMI",
+                        5 => "INIT",
+                        7 => "external interrupt",
+                        _ => "invalid",
+                    };
+                    say(format_args!(
+                        "I/O APIC line {gsi}: vector {:#04x}, {delivery}, destination {} ({}), {}-triggered, active {}, {}",
+                        entry & 0xff,
+                        entry >> 56,
+                        if entry & (1 << 11) != 0 { "logical" } else { "physical" },
+                        if entry & (1 << 15) != 0 { "level" } else { "edge" },
+                        if entry & (1 << 13) != 0 { "low" } else { "high" },
+                        if entry & (1 << 16) != 0 { "masked" } else { "enabled" }
+                    ));
+                }
+            }
+            Err(err) => say(format_args!("I/O APIC: its state cannot be read: {err}")),
+        }
+
+        match vcpu.lapic() {
+            Ok(regs) => {
+                let reg = |off: usize| u32::from_le_bytes(regs[off..off + 4].try_into().unwrap());
+                // The numbers of the interrupt vectors whose bits are set in
+                // the eight registers that start at `off`.
+                let set = |off: usize| {
+                    (16..256u32)
+                        .filter(|&v| reg(off + (v / 32) as usize * 4) & (1 << (v % 32)) != 0)
+                        .map(|v| format!("{v:#04x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let svr = reg(0xf0);
+                say(format_args!(
+                    "local APIC: id {}, task priority {:#x}, {} (spurious vector register {svr:#010x})",
+                    reg(0x20) >> 24,
+                    reg(0x80),
+                    if svr & 0x100 != 0 { "interrupts enabled" } else { "interrupts disabled" }
+                ));
+                say(format_args!("local APIC: in service [{}], requested [{}]", set(0x100), set(0x200)));
+                say(format_args!(
+                    "local APIC: timer {:#010x} (count {} of {}, divide {:#x}), LINT0 {:#010x}, LINT1 {:#010x}, error {:#010x}",
+                    reg(0x320),
+                    reg(0x390),
+                    reg(0x380),
+                    reg(0x3e0),
+                    reg(0x350),
+                    reg(0x360),
+                    reg(0x370)
+                ));
+            }
+            Err(err) => say(format_args!("local APIC: its state cannot be read: {err}")),
+        }
+
+        let state = vcpu.mp_state().unwrap_or("in an unknown state");
+        say(format_args!("processor: {state}; {}", registers(vcpu)));
     }
 
     fn run_on(&self, vcpu: &Vcpu, limits: &Limits) -> Outcome {
@@ -739,7 +862,8 @@ impl Machine {
             return Outcome::Failed(format!("the wake-up signal cannot be prepared: {err}"));
         }
         // Its drop stops the watchdog thread, so the run leaves nothing behind.
-        let watchdog = Watchdog::start(limits.timeout);
+        let started = Instant::now();
+        let watchdog = Watchdog::start(limits.timeout, limits.break_after);
         let outcome = loop {
             match self.control.request() {
                 Some(Request::Reset) => break Outcome::Reset,
@@ -753,6 +877,18 @@ impl Machine {
             if watchdog.expired() {
                 break Outcome::TimedOut;
             }
+            if watchdog.break_due() {
+                match vcpu.inject_debug() {
+                    Ok(()) => {
+                        watchdog.break_taken();
+                        eprintln!("engine: debug break handed to the guest {:.3} s after the start of the run", started.elapsed().as_secs_f64());
+                    }
+                    // An exception is already on its way to the guest; the
+                    // break is handed over after the next run delivered it.
+                    Err(err) if err.raw_os_error() == Some(sys::EBUSY) => {}
+                    Err(err) => break Outcome::Failed(format!("a debug break cannot be handed to the guest: {err}")),
+                }
+            }
             let run = match vcpu.run() {
                 Ok(run) => run,
                 // The wake-up signal ended the run before anything happened.
@@ -760,17 +896,29 @@ impl Machine {
                 Err(err) => break Outcome::Failed(format!("the virtual processor cannot run: {err}")),
             };
             self.housekeeping();
-            match serve(&self.devices, &run, run.exit()) {
-                Flow::Continue => {}
+            let flow = match serve(&self.devices, &run, run.exit()) {
                 Flow::Park => {
-                    // The wake-up signal must not end the parking: it is only
-                    // for the watchdog and later for input.
+                    // With the interrupt chips inside the kernel, which is the
+                    // only arrangement this machine builds, a halt never
+                    // leaves the run request; this is for a kernel that
+                    // reports it. The run that waits is served like the first
+                    // one, and the wake-up signal must not end it for good: it
+                    // is only for the watchdog and later for input.
                     match vcpu.park() {
-                        Ok(()) => {}
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Ok(waited) => match serve(&self.devices, &waited, waited.exit()) {
+                            // A second halt is served by the next pass.
+                            Flow::Park => Flow::Continue,
+                            flow => flow,
+                        },
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => Flow::Continue,
                         Err(err) => break Outcome::Failed(format!("the halted processor cannot wait: {err}")),
                     }
                 }
+                flow => flow,
+            };
+            match flow {
+                Flow::Continue => {}
+                Flow::Park => {}
                 Flow::Reinject => {
                     if let Err(err) = vcpu.inject_debug() {
                         break Outcome::Failed(format!("a debug exception cannot be handed back: {err}"));
@@ -1083,5 +1231,28 @@ mod tests {
         let two = Config { cpus: 2, ..Config::default() };
         assert!(matches!(Machine::new(two, disk, log), Err(MachineError::Processors(2))));
         assert_eq!(Config::default().memory_bytes(), 2048 << 20);
+    }
+
+    /// The watchdog asks for the debug break when its time has come, without
+    /// ending the run, and asks for it only once.
+    #[test]
+    fn the_watchdog_asks_for_the_break_before_the_time_limit() {
+        assert!(Watchdog::start(None, None).thread.is_none(), "nothing to wait for");
+        // The wake-up signal stays pending in this thread: the test reads only the flags.
+        sys::thread_mask(sys::SIG_BLOCK, sys::WAKE_SIGNAL).unwrap();
+        let watchdog = Watchdog::start(Some(Duration::from_millis(600)), Some(Duration::from_millis(20)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !watchdog.break_due() {
+            assert!(Instant::now() < deadline, "the break was not asked for");
+            sys::sleep_ns(2_000_000);
+        }
+        assert!(!watchdog.expired(), "the break comes before the time limit");
+        watchdog.break_taken();
+        sys::sleep_ns(100_000_000);
+        assert!(!watchdog.break_due(), "the break is not asked for twice");
+        while !watchdog.expired() {
+            assert!(Instant::now() < deadline, "the run did not expire");
+            sys::sleep_ns(5_000_000);
+        }
     }
 }
