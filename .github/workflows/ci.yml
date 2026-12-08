@@ -74,21 +74,17 @@ jobs:
           cc -Wall -Wextra -o /tmp/kvm_probe tools/kvm_probe.c
           /tmp/kvm_probe
       - name: Boot the image and wait for the stop text
-        # A diagnostic round while the first disk interrupt is missing: the
-        # device trace, the queue report at the end of the run and, from a
-        # debug break at 25 seconds (the kernel reaches the stall within
-        # about 3 seconds), the kernel's own trace of the block, scheduling,
-        # interrupt handler and timer events; apic=debug makes the kernel
-        # print how it routed each interrupt pin. Without these options the
-        # full boot needs 1500 seconds.
+        # The device trace, the queue report at the end of the run and the
+        # kernel's interrupt routing (apic=debug) stay switched on while the
+        # boot is being brought up. The debug break is left out until it
+        # works: the KVM entry failed right after the break was handed over.
         run: |
           uname -r
-          scripts/boot_test.sh target/release/engine "Run /init as init process" 240
+          scripts/boot_test.sh target/release/engine "Run /init as init process" 600
         env:
           ENGINE_KVM_TRACE: "1"
           ENGINE_DEVICE_TRACE: "1"
-          BOOT_BREAK_AFTER: "25"
-          BOOT_APPEND: "ftrace_dump_on_oops trace_buf_size=512 trace_event=block:*,sched:sched_switch,sched:sched_wakeup,irq:irq_handler_entry,timer:timer_expire_entry apic=debug"
+          BOOT_APPEND: "apic=debug"
       - name: Serial log and screenshot
         if: always()
         uses: actions/upload-artifact@v4

@@ -139,14 +139,14 @@ fn split_ring_walk() {
     let mut chain = DescChain::default();
 
     // No request pending.
-    assert!(!q.pop(&mem, true, &mut chain));
+    assert_eq!(q.pop(&mem, true, &mut chain), Taken::Empty);
 
     // A direct chain of two descriptors: request (16 bytes) and response (32 bytes).
     ring.desc(0, 0x4_0000, 16, DESC_F_NEXT, 1);
     ring.desc(1, 0x4_1000, 32, DESC_F_WRITE, 0);
     mem.write_u32(0x4_0000, 0x0100_abcd);
     ring.avail(0);
-    assert!(q.pop(&mem, true, &mut chain));
+    assert_eq!(q.pop(&mem, true, &mut chain), Taken::Complete);
     assert_eq!(chain.id, 0);
     assert_eq!(chain.descs.len(), 2);
     assert_eq!(chain.read_len(), 16);
@@ -158,9 +158,11 @@ fn split_ring_walk() {
     assert_eq!(mem.read_u8(0x4_101f), 7);
     let mut small = [0u8; 4];
     assert_eq!(chain.read(&mem, &mut small), 4, "reads only what fits");
-    assert!(!q.pop(&mem, true, &mut chain), "nothing more is pending");
+    assert_eq!(q.pop(&mem, true, &mut chain), Taken::Empty, "nothing more is pending");
 
-    // Second request: the head descriptor points at an indirect table.
+    // Second request: the head descriptor points at an indirect table. The
+    // entries of such a table are consecutive and their `next` fields are
+    // unused; like the Linux driver, the test leaves them at any value.
     for i in 0..8 {
         ring.desc(i, 0, 0, 0, 0);
     }
@@ -178,10 +180,10 @@ fn split_ring_walk() {
         mem.write_u64(a, *addr);
         mem.write_u32(a + 8, *len);
         mem.write_u8(a + 12, *flags);
-        mem.write_u16(a + 13, i as u16 + 1);
+        mem.write_u16(a + 13, 0xbeef);
     }
     ring.avail(0);
-    assert!(q.pop(&mem, true, &mut chain));
+    assert_eq!(q.pop(&mem, true, &mut chain), Taken::Complete);
     assert_eq!(chain.id, 0);
     assert_eq!(chain.descs.len(), 3);
     assert_eq!(chain.read_len(), 8);
@@ -189,18 +191,25 @@ fn split_ring_walk() {
 
     // Without the indirect feature the same head is a single descriptor.
     ring.avail(0);
-    assert!(q.pop(&mem, false, &mut chain));
+    assert_eq!(q.pop(&mem, false, &mut chain), Taken::Complete);
     assert_eq!(chain.descs.len(), 1);
     assert_eq!(chain.descs[0].flags, DESC_F_INDIRECT);
 
     // A chain that leaves the descriptor table is dropped, as is a head
-    // beyond the queue size.
+    // beyond the queue size; the trace names the reason.
     ring.desc(2, 0, 0, DESC_F_NEXT, 99);
     ring.avail(2);
-    assert!(!q.pop(&mem, true, &mut chain));
+    assert_eq!(q.pop(&mem, true, &mut chain), Taken::Malformed("the chain leaves the descriptor table"));
     ring.avail(8);
-    assert!(!q.pop(&mem, true, &mut chain));
+    assert_eq!(q.pop(&mem, true, &mut chain), Taken::Malformed("the head descriptor lies outside the descriptor table"));
     assert_eq!(q.last_avail_idx, 5, "dropped chains are consumed all the same");
+
+    // An indirect chain that does not end inside its table is dropped too.
+    mem.write_u8(table + 2 * 16 + 12, DESC_F_NEXT | DESC_F_WRITE);
+    ring.desc(0, table, 3 * 16, DESC_F_INDIRECT, 0);
+    ring.avail(0);
+    assert_eq!(q.pop(&mem, true, &mut chain), Taken::Malformed("the chain leaves its indirect table"));
+    assert_eq!(q.last_avail_idx, 6);
 
     // Completions.
     q.push_used(&mem, 0, 32);

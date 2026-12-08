@@ -194,6 +194,18 @@ impl DescChain {
     }
 }
 
+/// Result of taking the next request from the available ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    /// The driver has offered no request that the device has not taken yet.
+    Empty,
+    /// A complete descriptor chain was taken.
+    Complete,
+    /// An entry was consumed, but its descriptors do not form a chain the
+    /// device can use. The entry is skipped; nothing is completed for it.
+    Malformed(&'static str),
+}
+
 /// One split virtqueue: the addresses the driver chose and the device's
 /// position in the rings.
 #[derive(Debug, Clone)]
@@ -257,14 +269,13 @@ impl QueueState {
     }
 
     /// Takes the next request chain from the available ring into `chain`.
-    /// Returns false when no request is pending or the chain is malformed.
-    pub fn pop(&mut self, mem: &GuestMemory, indirect: bool, chain: &mut DescChain) -> bool {
+    pub fn pop(&mut self, mem: &GuestMemory, indirect: bool, chain: &mut DescChain) -> Taken {
         if !self.ready || self.size == 0 {
-            return false;
+            return Taken::Empty;
         }
         let idx = mem.read_u16(self.avail + 2);
         if idx == self.last_avail_idx {
-            return false;
+            return Taken::Empty;
         }
         let slot = self.avail + 4 + u64::from(self.last_avail_idx % self.size) * 2;
         let head = mem.read_u16(slot);
@@ -272,35 +283,44 @@ impl QueueState {
         chain.id = head;
         chain.descs.clear();
 
-        let Some(first) = self.desc_at(mem, head) else { return false };
+        let Some(first) = self.desc_at(mem, head) else {
+            return Taken::Malformed("the head descriptor lies outside the descriptor table");
+        };
         // The head descriptor may point at an indirect table that replaces
         // the rest of the chain.
-        let (base, count, mut i) = if indirect && first.flags & DESC_F_INDIRECT != 0 {
-            (first.addr, (first.len / 16).min(MAX_CHAIN), 0)
+        let (base, count, mut i, consecutive) = if indirect && first.flags & DESC_F_INDIRECT != 0 {
+            (first.addr, (first.len / 16).min(MAX_CHAIN), 0, true)
         } else {
             chain.descs.push(first);
             if first.flags & DESC_F_NEXT == 0 {
-                return true;
+                return Taken::Complete;
             }
-            (self.desc, u32::from(self.size), first.next)
+            (self.desc, u32::from(self.size), first.next, false)
         };
         loop {
             if u32::from(i) >= count {
-                return false; // the chain left its table
+                return Taken::Malformed(if consecutive {
+                    "the chain leaves its indirect table"
+                } else {
+                    "the chain leaves the descriptor table"
+                });
             }
             let d = Self::read_desc(mem, base + u64::from(i) * 16);
             // Only a head descriptor may name an indirect table.
             if d.flags & DESC_F_INDIRECT != 0 {
-                return false;
+                return Taken::Malformed("a descriptor that is not the head names an indirect table");
             }
             chain.descs.push(d);
             if d.flags & DESC_F_NEXT == 0 {
-                return true;
+                return Taken::Complete;
             }
             if chain.descs.len() as u32 >= MAX_CHAIN {
-                return false;
+                return Taken::Malformed("the chain is longer than the device follows");
             }
-            i = d.next;
+            // The entries of an indirect table are consecutive and their
+            // `next` fields are unused (the Linux driver never writes them);
+            // only a chain in the descriptor table is linked by `next`.
+            i = if consecutive { i.wrapping_add(1) } else { d.next };
         }
     }
 
@@ -898,20 +918,34 @@ impl VirtioPci {
         let offered = mem.read_u16(q.avail + 2);
         let before = q.last_avail_idx;
         let mut handled = 0u32;
+        let mut malformed = 0u32;
         SCRATCH.with(|scratch| {
             let mut chain = scratch.borrow_mut();
             loop {
-                let more = q.pop(&mem, indirect, &mut chain);
-                if !more {
-                    break;
+                match q.pop(&mem, indirect, &mut chain) {
+                    Taken::Empty => break,
+                    Taken::Complete => {
+                        let len = self.dev.handle_request(&mem, queue, &chain);
+                        q.push_used(&mem, chain.id, len);
+                        handled += 1;
+                    }
+                    Taken::Malformed(why) => {
+                        // The request is skipped; the trace names the reason
+                        // and the descriptors that were read before it.
+                        malformed += 1;
+                        let descs: Vec<String> = chain.descs.iter().map(|d| show_desc(*d)).collect();
+                        self.traced(format_args!(
+                            "{}: request {} in queue {queue} is dropped: {why}; descriptors read: [{}]",
+                            self.label(),
+                            chain.id,
+                            descs.join("; ")
+                        ));
+                    }
                 }
-                let len = self.dev.handle_request(&mem, queue, &chain);
-                q.push_used(&mem, chain.id, len);
-                handled += 1;
             }
         });
         self.traced(format_args!(
-            "{}: notification for queue {queue}: the driver offers up to {offered}, the device had taken {before}; {handled} request(s) handled",
+            "{}: notification for queue {queue}: the driver offers up to {offered}, the device had taken {before}; {handled} request(s) handled, {malformed} dropped as malformed",
             self.label()
         ));
         self.signal(q, event_idx);
