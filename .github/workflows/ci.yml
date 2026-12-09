@@ -33,11 +33,12 @@ jobs:
       - name: Build (release)
         run: cargo build --release --locked
       - name: Start a display server for the window tests
+        # The runners have Xvfb already; the window tests take turns on it,
+        # and without one they end at once instead.
         run: |
-          sudo apt-get install -y -qq xvfb >/dev/null
           Xvfb :77 -screen 0 1280x800x24 -ac -nolisten tcp -shmem &
           sleep 2
-          DISPLAY=:77 xdpyinfo >/dev/null 2>&1 || { apt-get install -y -qq x11-utils >/dev/null; DISPLAY=:77 xdpyinfo | head -3; }
+          ls -l /tmp/.X11-unix/
       - name: Unit tests
         run: DISPLAY=:77 cargo test --release --locked
       - name: Package

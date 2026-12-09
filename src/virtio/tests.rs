@@ -94,6 +94,11 @@ impl Ring {
         self.avail + 4 + 2 * u64::from(self.size)
     }
 
+    /// Address of the avail event field of the used ring.
+    fn avail_event(&self) -> u64 {
+        self.used + 4 + 8 * u64::from(self.size)
+    }
+
     fn desc(&self, i: u16, addr: u64, len: u32, flags: u8, next: u16) {
         let a = self.desc + u64::from(i) * 16;
         self.mem.write_u64(a, addr);
@@ -516,6 +521,58 @@ fn linux_probe_sequence() {
     // A notification for an unknown queue is harmless.
     mmio_write(&bus, 0x3004, 0, 2);
     assert_eq!(mmio(&bus, 0x3004, 2), 0, "notifications read as zero");
+}
+
+#[test]
+fn the_device_publishes_how_far_it_has_come() {
+    // With the event index feature the driver suppresses its kick when the
+    // device is close enough to its position, as the `avail_event` field of
+    // the used ring says. A device that never writes the field strands every
+    // request after the first one: the Linux block driver offers its second
+    // request, reads the stale field and never kicks.
+    let mem = test_mem();
+    let irq = Arc::new(CountIrq(Mutex::new(Vec::new())));
+    let echo = Arc::new(Echo { requests: AtomicU32::new(0) });
+    let mut bus = PciBus::new();
+    let pci = Arc::new(VirtioPci::new(echo.clone(), mem.clone(), irq.clone(), 10));
+    bus.attach(1, pci.clone(), 0xc000_0000);
+    const BASE: u8 = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+
+    // The event index feature is part of the offer; the driver takes it.
+    let offered = 1 << 60 | 1 | F_VERSION_1 | F_RING_INDIRECT_DESC | F_RING_EVENT_IDX;
+    assert_eq!(mmio(&bus, 0x04, 4), (offered & 0xffff_ffff) as u64);
+    mmio_write(&bus, 0x14, 0, 1);
+    mmio_write(&bus, 0x14, u64::from(BASE), 1);
+    mmio_write(&bus, 0x08, 0, 4);
+    mmio_write(&bus, 0x0c, (offered & 0xffff_ffff) as u64, 4);
+    mmio_write(&bus, 0x08, 1, 4);
+    mmio_write(&bus, 0x0c, ((offered >> 32) & 0xffff_ffff) as u64, 4);
+    mmio_write(&bus, 0x14, u64::from(BASE | STATUS_FEATURES_OK | STATUS_DRIVER_OK), 1);
+    assert_eq!(mmio(&bus, 0x14, 1) as u8 & STATUS_FEATURES_OK, STATUS_FEATURES_OK);
+
+    // Queue setup and activation, the way the kernel's setup_vq() does it.
+    let ring = Ring::new(mem.clone(), 8);
+    setup_queue(&bus, &ring);
+    mmio_write(&bus, 0x1c, 1, 2);
+    // A stale field from an earlier run of the device is replaced: nothing
+    // has been taken.
+    assert_eq!(mem.read_u16(ring.avail_event()), 0);
+
+    // One request is taken and completed; the field must say so.
+    ring.desc(0, 0x4_0000, 16, DESC_F_NEXT, 1);
+    ring.desc(1, 0x4_1000, 32, DESC_F_WRITE, 0);
+    ring.avail(0);
+    mmio_write(&bus, 0x3000, 0, 2);
+    assert_eq!(echo.requests(), 1);
+    assert_eq!(mem.read_u16(ring.avail_event()), 1, "one request has been taken");
+
+    // The Linux rule for the second request: with the field at 1 and the
+    // driver at 1, the kick is needed and the device takes the request.
+    ring.avail(0);
+    mmio_write(&bus, 0x3000, 0, 2);
+    assert_eq!(echo.requests(), 2);
+    assert_eq!(mem.read_u16(ring.avail_event()), 2);
+    assert_eq!(mem.read_u16(ring.used + 2), 2);
 }
 
 #[test]

@@ -343,6 +343,18 @@ impl QueueState {
         mem.write_u16(self.used + 2, self.used_idx);
     }
 
+    /// Publishes how far the device has come in the available ring. The
+    /// driver reads this `avail_event` field after its kick to decide whether
+    /// the next request still needs one; leaving it behind at the start makes
+    /// it suppress every later kick, so the device waits forever for a
+    /// notification that never comes.
+    pub fn publish_avail_event(&self, mem: &GuestMemory) {
+        if !self.ready || self.size == 0 {
+            return;
+        }
+        mem.write_u16(self.used + 4 + u64::from(self.size) * 8, self.last_avail_idx);
+    }
+
     fn avail_flags(&self, mem: &GuestMemory) -> u16 {
         mem.read_u16(self.avail)
     }
@@ -899,6 +911,12 @@ impl VirtioPci {
             q.used,
             if q.ready { "ready" } else { "the rings are not in RAM, so it stays off" }
         ));
+        // The ring in RAM may still hold the event index of an earlier run of
+        // the device; the driver reads the field before its first kick, so it
+        // must say that nothing has been taken yet.
+        if q.ready {
+            q.publish_avail_event(&self.mem);
+        }
     }
 
     /// Handles the driver's notification for queue `q`: every pending request
@@ -948,6 +966,9 @@ impl VirtioPci {
             "{}: notification for queue {queue}: the driver offers up to {offered}, the device had taken {before}; {handled} request(s) handled, {malformed} dropped as malformed",
             self.label()
         ));
+        // How far the device has come goes into the used ring before the
+        // interrupt, so the driver that reads it on wake-up sees it.
+        q.publish_avail_event(&mem);
         self.signal(q, event_idx);
     }
 }
