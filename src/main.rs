@@ -30,7 +30,7 @@ use iso9660::Iso;
 #[cfg(target_arch = "x86_64")]
 use machine::{Config, Limits, Machine, Outcome, SerialLog};
 
-const USAGE: &str = "usage: engine inspect <image.iso>\n       engine run <image.iso> [--memory <MiB>] [--append <text>] [--serial-log <file>] [--timeout <seconds>] [--until <text>] [--screenshot <file>] [--headless]";
+const USAGE: &str = "usage: engine inspect <image.iso>\n       engine run <image.iso> [--memory <MiB>] [--append <text>] [--serial-log <file>] [--timeout <seconds>] [--until <text>] [--screenshot <file>] [--keep-awake <seconds>] [--headless]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -68,6 +68,9 @@ struct RunOptions {
     screenshot: Option<String>,
     /// No window: the run shows nothing and takes no input.
     headless: bool,
+    /// Press a harmless key every this often, so a guest that blanks its
+    /// screen and sleeps without user input stays awake.
+    keep_awake: Option<Duration>,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -81,6 +84,7 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
         until: None,
         screenshot: None,
         headless: false,
+        keep_awake: None,
     };
     let mut i = 1;
     while i < args.len() {
@@ -106,6 +110,10 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
             }
             "--until" => options.until = Some(value.clone()),
             "--screenshot" => options.screenshot = Some(value.clone()),
+            "--keep-awake" => {
+                let seconds: u64 = value.parse().map_err(|_| format!("{name} needs a number of seconds, not {value}"))?;
+                options.keep_awake = Some(Duration::from_secs(seconds));
+            }
             other => return Err(format!("unknown option {other}")),
         }
         i += 2;
@@ -205,6 +213,28 @@ fn run(args: &[String]) -> ExitCode {
     }
 
     let limits = Limits { timeout: options.timeout };
+    // A keep-awake thread: Android blanks the screen and suspends the machine
+    // after a few minutes without user input, which ends a headless run long
+    // before anything can be seen. A harmless key press every so often counts
+    // as user activity; left shift is sent because no launcher reacts to it.
+    let mut keep_awake = None;
+    if let Some(every) = options.keep_awake {
+        let kbc = std::sync::Arc::clone(&machine.devices.kbc);
+        let wake = std::sync::Arc::clone(&machine.wake);
+        keep_awake = Some(std::thread::Builder::new()
+            .name("keep-awake".into())
+            .spawn(move || {
+                let mut pressed = false;
+                loop {
+                    std::thread::sleep(every);
+                    // The left shift key: scan set 2 code 0x12.
+                    kbc.key(false, 0x12, pressed);
+                    wake.poke();
+                    pressed = !pressed;
+                }
+            })
+            .ok());
+    }
     let outcome = loop {
         let outcome = machine.run(&limits);
         match outcome {
@@ -217,6 +247,10 @@ fn run(args: &[String]) -> ExitCode {
             outcome => break outcome,
         }
     };
+    if let Some(thread) = keep_awake.take() {
+        // The thread sleeps; the process ends when the main one does.
+        drop(thread);
+    }
     if let Some(mut window) = window.take() {
         window.join();
     }
@@ -322,7 +356,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn run_options_are_read_from_the_command_line() {
-        let line = r#"android.iso --memory 4096 --append debug --serial-log serial.txt --timeout 90 --until login: --screenshot screen.png --headless"#;
+        let line = r#"android.iso --memory 4096 --append debug --serial-log serial.txt --timeout 90 --until login: --screenshot screen.png --keep-awake 60 --headless"#;
         let options = parse_run(&words(line)).unwrap();
         assert_eq!(options.image, "android.iso");
         assert_eq!(options.config.memory_mib, 4096);
@@ -331,6 +365,7 @@ mod tests {
         assert_eq!(options.timeout, Some(Duration::from_secs(90)));
         assert_eq!(options.until.as_deref(), Some("login:"));
         assert_eq!(options.screenshot.as_deref(), Some("screen.png"));
+        assert_eq!(options.keep_awake, Some(Duration::from_secs(60)));
         assert!(options.headless);
         let plain = parse_run(&words("android.iso")).unwrap();
         assert_eq!(plain.config.memory_mib, Config::default().memory_mib);
@@ -349,6 +384,7 @@ mod tests {
         assert_eq!(parse_run(&words("android.iso --until --timeout 5")).unwrap_err(), "--until needs a value");
         assert_eq!(parse_run(&words("android.iso --memory many")).unwrap_err(), "--memory needs a number of MiB, not many");
         assert!(parse_run(&words("android.iso --timeout later")).unwrap_err().starts_with("--timeout needs a number of seconds"));
+        assert!(parse_run(&words("android.iso --keep-awake often")).unwrap_err().starts_with("--keep-awake needs a number of seconds"));
         assert_eq!(parse_run(&words("android.iso --colour red")).unwrap_err(), "unknown option --colour");
     }
 }

@@ -62,6 +62,10 @@ EXTRA=()
 if [ -n "$UNTIL" ]; then
   EXTRA+=(--until "$UNTIL")
 fi
+# Nobody touches the machine, and Android blanks its screen and suspends after
+# a few minutes without user input; a key press every minute keeps it awake so
+# the run sees (and the screenshot shows) the whole start-up.
+EXTRA+=(--keep-awake 60)
 if [ -n "${BOOT_APPEND:-}" ]; then
   APPEND+=" $BOOT_APPEND"
 fi

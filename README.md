@@ -46,6 +46,7 @@ screen, and shows what the guest draws. Options:
 | `--timeout <seconds>` | The run ends when this much time has passed (exit code 124). |
 | `--until <text>` | The run ends with success once the serial output contains this text. |
 | `--screenshot <file>` | Where a picture of the display is written at the end. |
+| `--keep-awake <seconds>` | Press a harmless key every so often, so a guest that blanks its screen and sleeps without user input stays awake. |
 | `--headless` | No window; nothing is shown and no input is taken. |
 
 Example — boot with the serial output kept, a screenshot after five minutes:
