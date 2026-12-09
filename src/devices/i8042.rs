@@ -133,6 +133,12 @@ const SET2_OF_SET1: [u8; 128] = [
     48, 56, 64, 72, 80, 87, 111, 19, 25, 57, 81, 83, 92, 95, 98, 99, 100, 101, 103, 104, 106, 109, 110,
 ];
 
+/// Scan set 2 make code of the key with scan set 1 code `code`, or 0 for a
+/// code that no key has. The window needs it for the keys of the host.
+pub fn set2_of_set1(code: u8) -> u8 {
+    SET2_OF_SET1.get(usize::from(code)).copied().unwrap_or(0)
+}
+
 /// Scan set 1 code of the key with scan set 2 code `c`, or 0 when `c` is not a key code.
 fn set1_of_set2(code: u8) -> u8 {
     SET2_OF_SET1.iter().position(|&set2| set2 == code).map_or(0, |set1| set1 as u8)

@@ -56,6 +56,12 @@ pub const SIG_SETMASK: c_int = 2;
 pub const SIGUSR1: c_int = 10;
 pub const SIGUSR2: c_int = 12;
 
+/// A shared memory segment made only for the caller, and what `shmctl` is
+/// asked for below.
+pub const IPC_PRIVATE: c_int = 0;
+pub const IPC_CREAT: c_int = 0o1000;
+pub const IPC_RMID: c_int = 0;
+
 /// Restart interrupted system calls after the handler returns.
 pub const SA_RESTART: c_int = 0x1000_0000;
 
@@ -209,6 +215,7 @@ extern "C" {
     pub fn shmget(key: c_int, size: size_t, flags: c_int) -> c_int;
     pub fn shmat(id: c_int, addr: *const c_void, flags: c_int) -> *mut c_void;
     pub fn shmctl(id: c_int, cmd: c_int, buf: *mut c_void) -> c_int;
+    pub fn shmdt(addr: *const c_void) -> c_int;
     pub fn getaddrinfo(node: *const c_char, service: *const c_char, hints: *const c_void, res: *mut *mut c_void) -> c_int;
 }
 

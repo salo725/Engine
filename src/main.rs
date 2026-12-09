@@ -16,6 +16,7 @@ mod iso9660;
 mod machine;
 mod virtio;
 mod sys;
+mod x11;
 
 use std::path::Path;
 use std::process::ExitCode;
