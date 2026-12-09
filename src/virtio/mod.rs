@@ -948,16 +948,18 @@ impl VirtioPci {
                         handled += 1;
                     }
                     Taken::Malformed(why) => {
-                        // The request is skipped; the trace names the reason
-                        // and the descriptors that were read before it.
+                        // The chain is completed empty: a driver that waits
+                        // for its request would wait forever otherwise. The
+                        // trace names the reason and the descriptors read.
                         malformed += 1;
                         let descs: Vec<String> = chain.descs.iter().map(|d| show_desc(*d)).collect();
                         self.traced(format_args!(
-                            "{}: request {} in queue {queue} is dropped: {why}; descriptors read: [{}]",
+                            "{}: request {} in queue {queue} is completed as malformed: {why}; descriptors read: [{}]",
                             self.label(),
                             chain.id,
                             descs.join("; ")
                         ));
+                        q.push_used(&mem, chain.id, 0);
                     }
                 }
             }

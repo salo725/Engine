@@ -30,7 +30,7 @@ use iso9660::Iso;
 #[cfg(target_arch = "x86_64")]
 use machine::{Config, Limits, Machine, Outcome, SerialLog};
 
-const USAGE: &str = "usage: engine inspect <image.iso>\n       engine run <image.iso> [--memory <MiB>] [--append <text>] [--serial-log <file>] [--timeout <seconds>] [--break-after <seconds>] [--until <text>] [--screenshot <file>] [--headless]";
+const USAGE: &str = "usage: engine inspect <image.iso>\n       engine run <image.iso> [--memory <MiB>] [--append <text>] [--serial-log <file>] [--timeout <seconds>] [--until <text>] [--screenshot <file>] [--headless]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -62,8 +62,6 @@ struct RunOptions {
     serial_log: Option<String>,
     /// How long the guest may run.
     timeout: Option<Duration>,
-    /// After this much time a debug break is handed to the guest once.
-    break_after: Option<Duration>,
     /// The run ends with success once the serial output contains this text.
     until: Option<String>,
     /// Where a picture of the display is written at the end of the run.
@@ -80,7 +78,6 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
         append: String::new(),
         serial_log: None,
         timeout: None,
-        break_after: None,
         until: None,
         screenshot: None,
         headless: false,
@@ -106,10 +103,6 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
             "--timeout" => {
                 let seconds: u64 = value.parse().map_err(|_| format!("{name} needs a number of seconds, not {value}"))?;
                 options.timeout = Some(Duration::from_secs(seconds));
-            }
-            "--break-after" => {
-                let seconds: u64 = value.parse().map_err(|_| format!("{name} needs a number of seconds, not {value}"))?;
-                options.break_after = Some(Duration::from_secs(seconds));
             }
             "--until" => options.until = Some(value.clone()),
             "--screenshot" => options.screenshot = Some(value.clone()),
@@ -211,7 +204,7 @@ fn run(args: &[String]) -> ExitCode {
         };
     }
 
-    let limits = Limits { timeout: options.timeout, break_after: options.break_after };
+    let limits = Limits { timeout: options.timeout };
     let outcome = loop {
         let outcome = machine.run(&limits);
         match outcome {
@@ -329,21 +322,19 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn run_options_are_read_from_the_command_line() {
-        let line = r#"android.iso --memory 4096 --append debug --serial-log serial.txt --timeout 90 --break-after 30 --until login: --screenshot screen.png --headless"#;
+        let line = r#"android.iso --memory 4096 --append debug --serial-log serial.txt --timeout 90 --until login: --screenshot screen.png --headless"#;
         let options = parse_run(&words(line)).unwrap();
         assert_eq!(options.image, "android.iso");
         assert_eq!(options.config.memory_mib, 4096);
         assert_eq!(options.append, "debug");
         assert_eq!(options.serial_log.as_deref(), Some("serial.txt"));
         assert_eq!(options.timeout, Some(Duration::from_secs(90)));
-        assert_eq!(options.break_after, Some(Duration::from_secs(30)));
         assert_eq!(options.until.as_deref(), Some("login:"));
         assert_eq!(options.screenshot.as_deref(), Some("screen.png"));
         assert!(options.headless);
         let plain = parse_run(&words("android.iso")).unwrap();
         assert_eq!(plain.config.memory_mib, Config::default().memory_mib);
         assert!(plain.timeout.is_none());
-        assert!(plain.break_after.is_none());
         assert!(!plain.headless);
         // The only option without a value sits anywhere in the line.
         let headless_first = parse_run(&words("android.iso --headless --timeout 5")).unwrap();
@@ -358,7 +349,6 @@ mod tests {
         assert_eq!(parse_run(&words("android.iso --until --timeout 5")).unwrap_err(), "--until needs a value");
         assert_eq!(parse_run(&words("android.iso --memory many")).unwrap_err(), "--memory needs a number of MiB, not many");
         assert!(parse_run(&words("android.iso --timeout later")).unwrap_err().starts_with("--timeout needs a number of seconds"));
-        assert!(parse_run(&words("android.iso --break-after soon")).unwrap_err().starts_with("--break-after needs a number of seconds"));
         assert_eq!(parse_run(&words("android.iso --colour red")).unwrap_err(), "unknown option --colour");
     }
 }

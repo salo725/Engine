@@ -53,15 +53,11 @@ pub const BLOCK_SLOT: u8 = 1;
 /// PCI device number of the graphics adapter.
 pub const GPU_SLOT: u8 = 2;
 
-/// How long a run may last, and what interrupts it once.
+/// How long a run may last.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
     /// The virtual processor stops after this much time.
     pub timeout: Option<Duration>,
-    /// After this much time a debug break is handed to the guest once, to the
-    /// processor wherever it happens to be. A kernel asked to dump its trace
-    /// on an oops (`ftrace_dump_on_oops`) then prints what it was doing.
-    pub break_after: Option<Duration>,
 }
 
 /// What the machine is made of.
@@ -597,65 +593,38 @@ fn exception_name(vector: u8) -> &'static str {
 struct Watchdog {
     done: Arc<AtomicBool>,
     expired: Arc<AtomicBool>,
-    /// Set when the time of the debug break came; the run loop hands it over.
-    break_due: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Watchdog {
-    fn start(timeout: Option<Duration>, break_after: Option<Duration>) -> Watchdog {
+    fn start(timeout: Option<Duration>) -> Watchdog {
         let done = Arc::new(AtomicBool::new(false));
         let expired = Arc::new(AtomicBool::new(false));
-        let break_due = Arc::new(AtomicBool::new(false));
-        let thread = if timeout.is_none() && break_after.is_none() {
+        let thread = if timeout.is_none() {
             None
         } else {
             let done = Arc::clone(&done);
             let expired = Arc::clone(&expired);
-            let break_due = Arc::clone(&break_due);
             // The signal goes to the thread that runs the guest: this one.
             let processor = sys::thread_id();
             Some(thread::spawn(move || {
-                let start = Instant::now();
-                let expire = timeout.map(|limit| start + limit);
-                // The time of the break; gone once it has come.
-                let mut brk = break_after.map(|limit| start + limit);
+                let expire = Instant::now() + timeout.unwrap();
                 while !done.load(Ordering::Acquire) {
                     let now = Instant::now();
-                    if brk.is_some_and(|at| at <= now) {
-                        brk = None;
-                        break_due.store(true, Ordering::Release);
-                        sys::thread_signal(processor, sys::WAKE_SIGNAL);
-                    }
-                    if expire.is_some_and(|at| at <= now) {
+                    if expire <= now {
                         expired.store(true, Ordering::Release);
                         sys::thread_signal(processor, sys::WAKE_SIGNAL);
                         break;
                     }
-                    // Sleep until the nearest time still ahead, in steps that
-                    // notice the end of the run.
-                    let ahead = [brk, expire].into_iter().flatten().filter(|at| *at > now).min();
-                    let left = ahead.map_or(Duration::from_millis(50), |at| at.saturating_duration_since(now));
-                    sys::sleep_ns(left.min(Duration::from_millis(50)).as_nanos() as u64);
+                    sys::sleep_ns(expire.saturating_duration_since(now).min(Duration::from_millis(50)).as_nanos() as u64);
                 }
             }))
         };
-        Watchdog { done, expired, break_due, thread }
+        Watchdog { done, expired, thread }
     }
 
     fn expired(&self) -> bool {
         self.expired.load(Ordering::Acquire)
-    }
-
-    /// Whether the time of the debug break has come and it was not handed
-    /// over yet.
-    fn break_due(&self) -> bool {
-        self.break_due.load(Ordering::Acquire)
-    }
-
-    /// Notes that the break was handed over, so it is not asked for again.
-    fn break_taken(&self) {
-        self.break_due.store(false, Ordering::Release);
     }
 }
 
@@ -882,8 +851,7 @@ impl Machine {
         // The window thread wakes this thread when input arrived.
         self.wake.set_processor(sys::thread_id());
         // Its drop stops the watchdog thread, so the run leaves nothing behind.
-        let started = Instant::now();
-        let watchdog = Watchdog::start(limits.timeout, limits.break_after);
+        let watchdog = Watchdog::start(limits.timeout);
         let outcome = loop {
             match self.control.request() {
                 Some(Request::Reset) => break Outcome::Reset,
@@ -902,18 +870,6 @@ impl Machine {
             }
             if watchdog.expired() {
                 break Outcome::TimedOut;
-            }
-            if watchdog.break_due() {
-                match vcpu.inject_debug() {
-                    Ok(()) => {
-                        watchdog.break_taken();
-                        eprintln!("engine: debug break handed to the guest {:.3} s after the start of the run", started.elapsed().as_secs_f64());
-                    }
-                    // An exception is already on its way to the guest; the
-                    // break is handed over after the next run delivered it.
-                    Err(err) if err.raw_os_error() == Some(sys::EBUSY) => {}
-                    Err(err) => break Outcome::Failed(format!("a debug break cannot be handed to the guest: {err}")),
-                }
             }
             let run = match vcpu.run() {
                 Ok(run) => run,
@@ -1260,26 +1216,17 @@ mod tests {
         assert_eq!(Config::default().memory_bytes(), 2048 << 20);
     }
 
-    /// The watchdog asks for the debug break when its time has come, without
-    /// ending the run, and asks for it only once.
+    /// The watchdog ends the run when its time has come.
     #[test]
-    fn the_watchdog_asks_for_the_break_before_the_time_limit() {
-        assert!(Watchdog::start(None, None).thread.is_none(), "nothing to wait for");
-        // The wake-up signal stays pending in this thread: the test reads only the flags.
+    fn the_watchdog_ends_the_run_at_its_time_limit() {
+        assert!(Watchdog::start(None).thread.is_none(), "nothing to wait for");
+        // The wake-up signal stays pending in this thread: the test reads only the flag.
         sys::thread_mask(sys::SIG_BLOCK, sys::WAKE_SIGNAL).unwrap();
-        let watchdog = Watchdog::start(Some(Duration::from_millis(600)), Some(Duration::from_millis(20)));
+        let watchdog = Watchdog::start(Some(Duration::from_millis(40)));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !watchdog.break_due() {
-            assert!(Instant::now() < deadline, "the break was not asked for");
-            sys::sleep_ns(2_000_000);
-        }
-        assert!(!watchdog.expired(), "the break comes before the time limit");
-        watchdog.break_taken();
-        sys::sleep_ns(100_000_000);
-        assert!(!watchdog.break_due(), "the break is not asked for twice");
         while !watchdog.expired() {
             assert!(Instant::now() < deadline, "the run did not expire");
-            sys::sleep_ns(5_000_000);
+            sys::sleep_ns(2_000_000);
         }
     }
 }

@@ -6,10 +6,8 @@
 #
 # Usage: scripts/boot_test.sh <engine binary> [stop text] [seconds]
 #
-# A diagnostic round sets two environment variables. BOOT_BREAK_AFTER hands the
-# guest a debug break after that many seconds, and BOOT_APPEND adds options to
-# the kernel command line; a kernel told to dump its trace on an oops
-# (ftrace_dump_on_oops) then prints what it was doing when the break arrived.
+# A diagnostic round sets the environment variable BOOT_APPEND, which adds
+# options to the kernel command line.
 #
 # The image is downloaded once into work/iso (965 MB) and checked against its
 # SHA-256. It is untrusted data: the engine only ever reads it.
@@ -63,9 +61,6 @@ APPEND="initcall_debug ignore_loglevel"
 EXTRA=()
 if [ -n "$UNTIL" ]; then
   EXTRA+=(--until "$UNTIL")
-fi
-if [ -n "${BOOT_BREAK_AFTER:-}" ]; then
-  EXTRA+=(--break-after "$BOOT_BREAK_AFTER")
 fi
 if [ -n "${BOOT_APPEND:-}" ]; then
   APPEND+=" $BOOT_APPEND"
