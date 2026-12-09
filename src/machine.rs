@@ -205,6 +205,8 @@ pub enum Request {
     Reset,
     PowerOff,
     Suspend,
+    /// The window asks for the run to end at once.
+    Quit,
 }
 
 /// Where devices leave their requests. The thread of the virtual processor
@@ -218,8 +220,15 @@ impl Control {
             1 => Some(Request::Reset),
             2 => Some(Request::PowerOff),
             3 => Some(Request::Suspend),
+            4 => Some(Request::Quit),
             _ => None,
         }
+    }
+
+    /// Asks for the run to end at once (the window was closed for the second
+    /// time or its quit hotkey was used).
+    pub fn quit(&self) {
+        self.0.store(4, Ordering::Release);
     }
 }
 
@@ -474,6 +483,8 @@ pub enum Outcome {
     Reached,
     /// The time limit passed.
     TimedOut,
+    /// The window asked for the run to end.
+    Quit,
     /// The guest or the processor stopped with an error; the text says what
     /// happened and where the guest was.
     Failed(String),
@@ -671,6 +682,8 @@ pub struct Machine {
     pub serial_log: Arc<SerialLog>,
     /// Where the kernel, its ramdisk and the command line were placed.
     pub layout: Option<BootLayout>,
+    /// The window thread pokes this when input arrived for the guest.
+    pub wake: Arc<crate::window::Wake>,
     control: Arc<Control>,
     kvm: Kvm,
     vm: Arc<Vm>,
@@ -733,6 +746,7 @@ impl Machine {
             devices: Arc::new(devices),
             serial_log,
             layout: None,
+            wake: Arc::new(crate::window::Wake::default()),
             control,
             kvm,
             vm,
@@ -743,8 +757,7 @@ impl Machine {
     /// Loads a kernel as the Linux boot protocol describes, with its initial
     /// ramdisk and its command line, and puts the virtual processor in the
     /// state the 64-bit entry point of the kernel expects.
-    pub fn start(&mut self, kernel: &[u8], initrd: &[u8], cmdline: &str) -> Result<(), MachineError> {
-        let layout = boot::load(&self.mem, kernel, initrd, cmdline).map_err(MachineError::Boot)?;
+    pub fn start(&mut self, kernel: &[u8], initrd: &[u8], cmdline: &str) -> Result<(), MachineError> {        let layout = boot::load(&self.mem, kernel, initrd, cmdline).map_err(MachineError::Boot)?;
         let vcpu = MachineError::kvm(self.vm.create_vcpu(0), "creating the virtual processor")?;
         let cpuid = cpuid_model(MachineError::kvm(self.kvm.supported_cpuid(), "reading the processor features the host allows")?);
         MachineError::kvm(vcpu.set_cpuid2(&cpuid), "setting the processor features of the guest")?;
@@ -771,6 +784,11 @@ impl Machine {
         }
         self.vcpu = Some(vcpu);
         outcome
+    }
+
+    /// Where the window leaves its request to end the run.
+    pub fn control(&self) -> Arc<Control> {
+        Arc::clone(&self.control)
     }
 
     /// Ends the device trace with the state of the guest's interrupt
@@ -861,6 +879,8 @@ impl Machine {
         if let Err(err) = accept_wake_signal() {
             return Outcome::Failed(format!("the wake-up signal cannot be prepared: {err}"));
         }
+        // The window thread wakes this thread when input arrived.
+        self.wake.set_processor(sys::thread_id());
         // Its drop stops the watchdog thread, so the run leaves nothing behind.
         let started = Instant::now();
         let watchdog = Watchdog::start(limits.timeout, limits.break_after);
@@ -869,7 +889,13 @@ impl Machine {
                 Some(Request::Reset) => break Outcome::Reset,
                 Some(Request::PowerOff) => break Outcome::PoweredOff,
                 Some(Request::Suspend) => break Outcome::Suspended,
+                Some(Request::Quit) => break Outcome::Quit,
                 None => {}
+            }
+            // Input that arrived while the guest was halted has no exit of its
+            // own; the device work runs here, as it does after every exit.
+            if self.wake.take() {
+                self.housekeeping();
             }
             if self.serial_log.found() {
                 break Outcome::Reached;
@@ -927,6 +953,7 @@ impl Machine {
                 Flow::Request(Request::Reset) => break Outcome::Reset,
                 Flow::Request(Request::PowerOff) => break Outcome::PoweredOff,
                 Flow::Request(Request::Suspend) => break Outcome::Suspended,
+                Flow::Request(Request::Quit) => break Outcome::Quit,
                 Flow::Broken(why) => break Outcome::Failed(format!("{why}; {}", registers(vcpu))),
                 Flow::Failed(text) => break Outcome::Failed(format!("{text}; {}", registers(vcpu))),
             }

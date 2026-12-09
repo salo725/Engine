@@ -133,6 +133,10 @@ impl Drop for Segment {
     }
 }
 
+// The mapping belongs to whatever thread owns the window; it moves there once,
+// when the window thread starts, and is used only there afterwards.
+unsafe impl Send for Segment {}
+
 /// Shows pictures in one window.
 pub struct Painter {
     /// Major opcode of the MIT-SHM extension, when the server has it.

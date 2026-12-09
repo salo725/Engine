@@ -16,6 +16,8 @@ mod iso9660;
 mod machine;
 mod virtio;
 mod sys;
+#[cfg(target_arch = "x86_64")]
+mod window;
 mod x11;
 
 use std::path::Path;
@@ -28,7 +30,7 @@ use iso9660::Iso;
 #[cfg(target_arch = "x86_64")]
 use machine::{Config, Limits, Machine, Outcome, SerialLog};
 
-const USAGE: &str = "usage: engine inspect <image.iso>\n       engine run <image.iso> [--memory <MiB>] [--append <text>] [--serial-log <file>] [--timeout <seconds>] [--break-after <seconds>] [--until <text>] [--screenshot <file>]";
+const USAGE: &str = "usage: engine inspect <image.iso>\n       engine run <image.iso> [--memory <MiB>] [--append <text>] [--serial-log <file>] [--timeout <seconds>] [--break-after <seconds>] [--until <text>] [--screenshot <file>] [--headless]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -66,6 +68,8 @@ struct RunOptions {
     until: Option<String>,
     /// Where a picture of the display is written at the end of the run.
     screenshot: Option<String>,
+    /// No window: the run shows nothing and takes no input.
+    headless: bool,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -79,10 +83,16 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
         break_after: None,
         until: None,
         screenshot: None,
+        headless: false,
     };
     let mut i = 1;
     while i < args.len() {
         let name = args[i].as_str();
+        if name == "--headless" {
+            options.headless = true;
+            i += 1;
+            continue;
+        }
         let Some(value) = args.get(i + 1).filter(|v| !v.starts_with("--")) else {
             return Err(format!("{name} needs a value"));
         };
@@ -173,7 +183,50 @@ fn run(args: &[String]) -> ExitCode {
     eprintln!("engine: {} ({} MiB in {} area(s): {areas})", options.image, options.config.memory_mib, machine.ram.len());
     eprintln!("engine: kernel command line: {cmdline}");
 
-    let outcome = machine.run(&Limits { timeout: options.timeout, break_after: options.break_after });
+    // The window, unless the run was asked to show nothing. It ends the run
+    // through the quit closure; without a display server the run simply goes
+    // on without a window.
+    let mut window = None;
+    if !options.headless {
+        let quit = {
+            let control = machine.control();
+            let wake = std::sync::Arc::clone(&machine.wake);
+            move || {
+                control.quit();
+                wake.poke();
+            }
+        };
+        window = match window::WindowThread::start(
+            "Engine",
+            std::sync::Arc::clone(&machine.display),
+            std::sync::Arc::clone(&machine.devices.kbc) as std::sync::Arc<dyn window::GuestInput>,
+            std::sync::Arc::clone(&machine.devices.pm),
+            std::sync::Arc::new(quit),
+        ) {
+            Ok(window) => window,
+            Err(err) => {
+                eprintln!("engine: the window cannot be started: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+    }
+
+    let limits = Limits { timeout: options.timeout, break_after: options.break_after };
+    let outcome = loop {
+        let outcome = machine.run(&limits);
+        match outcome {
+            // A suspended guest wakes on its power button, which the window
+            // presses when it is closed.
+            Outcome::Suspended if window.is_some() => {
+                eprintln!("engine: the guest went to sleep; its power button wakes it (close the window again)");
+                continue;
+            }
+            outcome => break outcome,
+        }
+    };
+    if let Some(mut window) = window.take() {
+        window.join();
+    }
     let text = serial_log.text();
     if let Some(path) = &options.serial_log {
         if let Err(err) = std::fs::write(path, &text) {
@@ -207,6 +260,10 @@ fn run(args: &[String]) -> ExitCode {
         }
         Outcome::Suspended => {
             eprintln!("engine: the guest went to sleep");
+            ExitCode::SUCCESS
+        }
+        Outcome::Quit => {
+            eprintln!("engine: the window was closed");
             ExitCode::SUCCESS
         }
         Outcome::Reset => {
@@ -272,7 +329,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn run_options_are_read_from_the_command_line() {
-        let line = r#"android.iso --memory 4096 --append debug --serial-log serial.txt --timeout 90 --break-after 30 --until login: --screenshot screen.png"#;
+        let line = r#"android.iso --memory 4096 --append debug --serial-log serial.txt --timeout 90 --break-after 30 --until login: --screenshot screen.png --headless"#;
         let options = parse_run(&words(line)).unwrap();
         assert_eq!(options.image, "android.iso");
         assert_eq!(options.config.memory_mib, 4096);
@@ -282,10 +339,16 @@ mod tests {
         assert_eq!(options.break_after, Some(Duration::from_secs(30)));
         assert_eq!(options.until.as_deref(), Some("login:"));
         assert_eq!(options.screenshot.as_deref(), Some("screen.png"));
+        assert!(options.headless);
         let plain = parse_run(&words("android.iso")).unwrap();
         assert_eq!(plain.config.memory_mib, Config::default().memory_mib);
         assert!(plain.timeout.is_none());
         assert!(plain.break_after.is_none());
+        assert!(!plain.headless);
+        // The only option without a value sits anywhere in the line.
+        let headless_first = parse_run(&words("android.iso --headless --timeout 5")).unwrap();
+        assert!(headless_first.headless);
+        assert_eq!(headless_first.timeout, Some(Duration::from_secs(5)));
     }
 
     #[cfg(target_arch = "x86_64")]
