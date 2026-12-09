@@ -32,8 +32,14 @@ jobs:
           free -h
       - name: Build (release)
         run: cargo build --release --locked
+      - name: Start a display server for the window tests
+        run: |
+          sudo apt-get install -y -qq xvfb >/dev/null
+          Xvfb :77 -screen 0 1280x800x24 -ac -nolisten tcp -shmem &
+          sleep 2
+          DISPLAY=:77 xdpyinfo >/dev/null 2>&1 || { apt-get install -y -qq x11-utils >/dev/null; DISPLAY=:77 xdpyinfo | head -3; }
       - name: Unit tests
-        run: cargo test --release --locked
+        run: DISPLAY=:77 cargo test --release --locked
       - name: Package
         run: |
           strip -s target/release/engine || true
@@ -74,19 +80,18 @@ jobs:
           cc -Wall -Wextra -o /tmp/kvm_probe tools/kvm_probe.c
           /tmp/kvm_probe
       - name: Boot the image and wait for the stop text
-        # An exploratory round: the guest runs for 300 seconds without a stop
-        # text, and the image's own start-up keeps the kernel log switched on
-        # (its init silences it unless a DEBUG option is given; DEBUG=0 does
-        # not open the debug shell that waits for a key). The device trace and
-        # the queue report are printed at the end. The debug break is left
-        # out until it works: the KVM entry failed right after the break was
-        # handed over.
+        # The image loads its own graphics, keyboard and mouse modules from
+        # its system partition (EXTMOD on the kernel command line), which is
+        # what it needs to draw; the boot runs 600 seconds without a stop
+        # text so the screenshot and the serial log show how far Android
+        # gets. DEBUG=0 keeps the kernel log on without opening the debug
+        # shell of the image's start-up.
         run: |
           uname -r
-          scripts/boot_test.sh target/release/engine "" 300
+          scripts/boot_test.sh target/release/engine "" 600
         env:
           ENGINE_DEVICE_TRACE: "1"
-          BOOT_APPEND: "DEBUG=0"
+          BOOT_APPEND: 'DEBUG=0 EXTMOD="virtio-gpu atkbd psmouse"'
       - name: Serial log and screenshot
         if: always()
         uses: actions/upload-artifact@v4
